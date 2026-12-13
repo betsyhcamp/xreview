@@ -34,14 +34,14 @@
 
 ## Commands
 
-Session A runs these for you. Each one except `status` takes `--retry-uncertain`, which sends again a call that may have run.
+Session A runs these for you. Each command that calls a reviewer (`run`, `ask-claude`, `ask-codex`, `rank` and `finalize`) also takes `--retry-uncertain`, which sends again a call that may have run, and `--timeout <minutes>`, which sets how long each reviewer call may run, from 1 to 240 minutes, 60 by default. The review keeps the limit for its later calls, until it's given again.
 
 | Command | What it does |
 |---|---|
 | `xreview prepare <base>` | Checks git and creates the review folder |
 | `xreview prepare --spec <path>` | Checks git, saves a copy of the spec and creates the review folder |
 | `xreview check <name>` | Checks the tree and the reviewer prompt |
-| `xreview run <name> [--no-decision-rounds] [--claude-model <model>] [--claude-effort <level>]` | Starts the review, or picks it up where it stopped |
+| `xreview run <name> [--no-decision-rounds] [--claude-model <model>] [--claude-effort <level>] [--timeout <minutes>]` | Starts the review, or picks it up where it stopped |
 | `xreview status <name>` | Shows where the review stands |
 | `xreview ask-claude <name> --file <words>` | Sends your words to Session B |
 | `xreview ask-codex <name> [--decisions 2,4] --file <words>` | Sends your words to Codex, with the latest options of the decisions named |
@@ -51,4 +51,4 @@ Session A runs these for you. Each one except `status` takes `--retry-uncertain`
 
 `--file` names a file in the review's `inbox/` folder, relative to `.reviews/<name>/`.
 
-Exit codes: 0 success, including a stop; 1 a check failed; 2 a usage error; 3 a call failed, so a plain retry is safe; 4 a call is uncertain, because it may have run.
+Exit codes: 0 success, including a stop; 1 a check failed; 2 a usage error; 3 a call failed, so a plain retry is safe; 4 a call is uncertain, because it may have run, such as one killed at its time limit.
