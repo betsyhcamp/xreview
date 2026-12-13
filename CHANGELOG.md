@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on **Keep a Changelog** (https://keepachangelog.com/en/1.1.0/),
 and this project adheres to **Semantic Versioning** (https://semver.org/).
 
+## [0.6.0] - 2026-12-12
+
+### Added
+
+- **`--timeout <minutes>`** — Sets how long each reviewer call may run, from 1 to 240 minutes, on `xreview run`, `ask-claude`, `ask-codex`, `rank` and `finalize`, and in `/xreview:code-review`, `/xreview:spec-review` and both resume skills. The review keeps it for its later calls, and giving it again, as on a retry, changes it. At a stop, say "retry with 90 minutes".
+
+### Changed
+
+- **Reviewer calls get 60 minutes** — Up from 40, for both Session B and Codex.
+- **A timed-out call says how to give it more time** — Its message names `--timeout`, and for Session B's turns after its first, says that a retry resumes Session B's conversation.
+- **Status shows the limit** — While a reviewer works, `xreview status` shows its time limit beside the time so far.
+
 ## [0.5.0] - 2026-12-02
 
 ### Changed
@@ -91,3 +103,4 @@ Guidelines:
 [0.3.0]: https://github.com/betsyhcamp/xreview/releases/tag/v0.3.0
 [0.4.0]: https://github.com/betsyhcamp/xreview/releases/tag/v0.4.0
 [0.5.0]: https://github.com/betsyhcamp/xreview/releases/tag/v0.5.0
+[0.6.0]: https://github.com/betsyhcamp/xreview/releases/tag/v0.6.0
