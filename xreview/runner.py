@@ -240,6 +240,7 @@ class Runner:
         alone: bool = False,
         model: str | None = None,
         effort: str | None = None,
+        timeout: int | None = None,
     ):
         cli.enter_repo()
         self.name = name
@@ -250,6 +251,7 @@ class Runner:
             model,
             effort,
         )  # --claude-model, --claude-effort
+        self.timeout = timeout  # --timeout, in minutes
         # Finishing a dropped operation: no new reviewer calls.
         self.offline = False
         self.state = transcript.read_state(self.review)
@@ -371,9 +373,17 @@ class Runner:
             self.st["steps"].pop("run:setup-check", None)
         self.save()
 
+    def keep_timeout(self) -> None:
+        """Save a time limit given to this command, for its calls and all
+        later ones. Unlike Session B's model, it can always change."""
+        if self.timeout is not None:
+            self.st["timeout"] = self.timeout
+            self.save()
+
     def timeout_minutes(self) -> int:
-        """Each reviewer call's time limit."""
-        return procs.DEFAULT_MINUTES
+        """Each reviewer call's time limit: the last one given, else the
+        default."""
+        return self.st.get("timeout") or procs.DEFAULT_MINUTES
 
     def resent(self, prompt: str) -> str:
         return join(self.template("runner/resend-note"), prompt)
@@ -854,6 +864,7 @@ class Runner:
     def run(self) -> None:
         """Start the review, or pick it up from the last finished step,
         including an operation at a stop that's still pending."""
+        self.keep_timeout()
         self.choose_session_b()
         op = self.st["op"]
         if op and op["kind"] != "run":
@@ -1299,6 +1310,7 @@ class Runner:
         """Carry the developer's words to a reviewer. The same command and
         words as a pending operation pick it up; anything else drops it,
         once any answer it has left is recorded."""
+        self.keep_timeout()
         if not self.st["stopped"]:
             raise cli.CheckFailed(
                 "The review hasn't reached its first stop yet, so there's "
@@ -1743,8 +1755,9 @@ def run(
     alone: bool = False,
     model: str | None = None,
     effort: str | None = None,
+    timeout: int | None = None,
 ) -> None:
-    runner = Runner(name, retry, alone, model, effort)
+    runner = Runner(name, retry, alone, model, effort, timeout)
     with Lock(runner.review), awake(runner):
         runner.run()
 
@@ -1755,7 +1768,8 @@ def at_stop(
     given: str,
     retry: bool,
     numbers: list[int] | None = None,
+    timeout: int | None = None,
 ) -> None:
-    runner = Runner(name, retry)
+    runner = Runner(name, retry, timeout=timeout)
     with Lock(runner.review), awake(runner):
         runner.at_stop(kind, given, numbers)

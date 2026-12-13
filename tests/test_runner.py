@@ -498,6 +498,148 @@ def test_a_step_past_the_default_limit_is_killed_and_says_60_minutes(
     assert f"## {heading} (UNCERTAIN)" in review.transcript()
 
 
+# Each limit test sets how long a minute lasts, so limits pass in seconds.
+MINUTE = "XREVIEW_TEST_MINUTE_SECONDS"
+
+
+def test_a_step_past_its_timeout_is_killed_and_a_retry_can_raise_it(review):
+    sleeps = {MINUTE: "0.1", "FAKE_CLAUDE_SLEEPS": json.dumps({"plan": 4})}
+    result = review.run("--timeout", "20", **sleeps)  # 2 seconds
+    assert result.returncode == 4, result.stderr
+    assert "Claude timed out after 20 minutes and was killed." in (
+        result.stderr
+    )
+    assert review.run_state()["timeout"] == 20
+    result = review.run("--retry-uncertain", "--timeout", "200", **sleeps)
+    assert result.returncode == 0, result.stderr
+    assert review.headings()[-1] == "Step 5 — Claude final plan"
+    assert review.run_state()["timeout"] == 200
+
+
+def test_a_later_command_uses_the_saved_limit(review):
+    limit = {MINUTE: "0.02"}  # 60 minutes: 1.2 seconds
+    result = review.run("--timeout", "200", **limit)  # 4 seconds
+    assert result.returncode == 0, result.stderr
+    sleeps = {"FAKE_CLAUDE_SLEEPS": json.dumps({"question-1": 2.5})}
+    result = ask(review, "ask-claude", 1, **limit, **sleeps)
+    assert result.returncode == 0, result.stderr
+    assert review.run_state()["timeout"] == 200
+
+
+def test_ask_codex_times_out_at_the_saved_limit(review):
+    limit = {MINUTE: "0.1"}
+    assert review.run("--timeout", "20", **limit).returncode == 0
+    sleeps = {"FAKE_CODEX_SLEEPS": json.dumps({"question-1-for-codex": 30})}
+    result = ask(review, "ask-codex", 1, **limit, **sleeps)
+    assert result.returncode == 4, result.stderr
+    assert "Codex timed out after 20 minutes and was killed." in (
+        result.stderr
+    )
+
+
+def test_the_setup_check_uses_the_limit_and_says_nothing_of_it(review):
+    sleeps = {
+        MINUTE: "0.1",
+        "FAKE_CLAUDE_SLEEPS": json.dumps({"setup-check": 30}),
+    }
+    result = review.run("--timeout", "20", **sleeps)
+    assert result.returncode == 3, result.stderr
+    assert "Claude timed out after 20 minutes and was killed." in (
+        result.stderr
+    )
+    assert "--timeout <minutes>" not in result.stderr
+    assert review.calls("codex") == []
+
+
+def test_a_run_state_without_a_limit_runs_with_60_minutes(review):
+    cases = {"FAKE_CLAUDE_CASES": json.dumps({"plan": "error_after_work"})}
+    assert review.run("--timeout", "20", **cases).returncode == 4
+    st = review.run_state()
+    del st["timeout"]  # as a review started on 0.5.0 left it
+    (review.path / "run-state.json").write_text(json.dumps(st))
+    sleeps = {MINUTE: "0.1", "FAKE_CLAUDE_SLEEPS": json.dumps({"plan": 4})}
+    result = review.run("--retry-uncertain", **sleeps)
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize(
+    "flags, code",
+    [((), 4), (("--timeout", "200"), 0)],
+    ids=["saved", "raised"],
+)
+def test_a_reviewer_left_running_is_waited_for_until_the_saved_limit(
+    review, flags, code
+):
+    limit = {MINUTE: "0.1"}
+    sleeps = {"FAKE_CLAUDE_SLEEPS": json.dumps({"plan": 4})}
+    runner = review.background("--timeout", "20", **limit, **sleeps)
+    review.wait_for_reviewer("run:plan")
+    kill(runner.pid)
+    runner.wait()
+    result = review.run(*flags, **limit, **sleeps)
+    assert result.returncode == code, result.stderr
+    assert "from an earlier run; waiting for it to finish" in result.stderr
+
+
+@pytest.mark.parametrize(
+    "kind", ["ask-claude", "ask-codex", "rank", "finalize"]
+)
+@pytest.mark.parametrize("given", ["1", "240"])
+def test_a_stop_commands_limit_is_saved_though_it_comes_before_the_stop(
+    review, kind, given
+):
+    result = ask(review, kind, 1, WORDS, "--timeout", given)
+    assert result.returncode == 1
+    assert "hasn't reached its first stop" in result.stderr
+    assert review.run_state()["timeout"] == int(given)
+    assert review.counts() == (0, 0)
+
+
+@pytest.mark.parametrize("given", ["0", "241", "1.5", "abc", "90m"])
+def test_a_limit_that_isnt_whole_minutes_from_1_to_240_is_a_usage_error(
+    review, given
+):
+    result = review.run("--timeout", given)
+    assert result.returncode == 2
+    assert (
+        "xreview run: error: argument --timeout: "
+        f"'{given}' isn't a whole number of minutes from 1 to 240."
+    ) in result.stderr
+    assert not (review.path / "run-state.json").exists()
+    assert review.counts() == (0, 0)
+
+
+@pytest.mark.parametrize("command", ["prepare", "check", "status"])
+def test_commands_that_call_no_reviewer_dont_take_a_limit(review, command):
+    result = review.xreview(command, review.name, "--timeout", "90")
+    assert result.returncode == 2
+    assert "unrecognized arguments: --timeout 90" in result.stderr
+
+
+def test_runs_limit_is_saved_though_the_run_stops_before_any_call(
+    repo, review
+):
+    (repo.path / "a.txt").write_text("edited\n")
+    result = review.run("--timeout", "90")
+    assert result.returncode == 1
+    assert review.run_state()["timeout"] == 90
+
+
+HELP = (
+    "minutes each reviewer call may run, from 1 to 240 (default: 60); kept "
+    "for later calls"
+)
+
+
+@pytest.mark.parametrize(
+    "command", ["run", "ask-claude", "ask-codex", "rank", "finalize"]
+)
+def test_each_command_that_calls_a_reviewer_takes_a_limit(review, command):
+    result = review.xreview(command, "--help")
+    assert result.returncode == 0
+    assert HELP in " ".join(result.stdout.split())
+
+
 def test_a_stop_signal_kills_the_reviewer_and_leaves_the_step_uncertain(
     review, process_gone
 ):
