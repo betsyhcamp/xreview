@@ -17,7 +17,6 @@ import uuid
 from .. import procs
 
 DISPLAY_NAME = "Codex"
-TIMEOUT_SECONDS = 40 * 60
 PROGRESS_SECONDS = 30
 OnStart = Callable[[int, "str | None"], None] | None
 
@@ -41,14 +40,20 @@ def version() -> str:
 
 
 def start(
-    prompt: str, repo: Path, run_dir: Path, on_start: OnStart = None
+    prompt: str,
+    repo: Path,
+    run_dir: Path,
+    on_start: OnStart = None,
+    minutes: int = procs.DEFAULT_MINUTES,
 ) -> tuple[str, str]:
     """Send prompt to a new read-only session; return (session_id, reply).
 
     on_start gets Codex's process ID and start time as soon as it starts.
     """
     call = procs.alone(
-        lambda calls: launch(calls, prompt, repo, run_dir, None, on_start)
+        lambda calls: launch(
+            calls, prompt, repo, run_dir, None, on_start, minutes
+        )
     )
     return finish(call, run_dir)
 
@@ -59,6 +64,7 @@ def resume(
     repo: Path,
     run_dir: Path,
     on_start: OnStart = None,
+    minutes: int = procs.DEFAULT_MINUTES,
 ) -> str:
     """Send prompt to an existing session; return the reply.
 
@@ -67,7 +73,7 @@ def resume(
     """
     call = procs.alone(
         lambda calls: launch(
-            calls, prompt, repo, run_dir, session_id, on_start
+            calls, prompt, repo, run_dir, session_id, on_start, minutes
         )
     )
     return finish(call, run_dir, session_id)[1]
@@ -97,10 +103,12 @@ def launch(
     run_dir: Path,
     session_id: str | None = None,
     on_start: OnStart = None,
+    minutes: int = procs.DEFAULT_MINUTES,
 ) -> procs.Call:
     """Start a Codex call in calls: a new read-only session, or session_id
-    resumed. Codex runs in its own process group, prompt on stdin, output
-    to files. finish() reads the call once it has ended."""
+    resumed, killed after minutes. Codex runs in its own process group,
+    prompt on stdin, output to files. finish() reads the call once it has
+    ended."""
     if shutil.which("codex") is None:
         raise CallFailed("Codex CLI not found on PATH.")
     try:
@@ -109,7 +117,7 @@ def launch(
             prompt,
             repo,
             run_dir,
-            timeout=TIMEOUT_SECONDS,
+            minutes=minutes,
             progress_every=PROGRESS_SECONDS,
             progress=lambda elapsed: report_progress(run_dir, elapsed),
             on_start=on_start,
@@ -130,7 +138,7 @@ def finish(
         )
     if call.timed_out:
         raise CallUncertain(
-            f"Codex timed out after {TIMEOUT_SECONDS // 60} minutes and was "
+            f"Codex timed out after {procs.in_words(call.minutes)} and was "
             "killed. It may have finished its turn first."
         )
     code = call.code

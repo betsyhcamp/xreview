@@ -16,6 +16,7 @@ import shlex
 import shutil
 import sys
 import tempfile
+import time
 
 import pytest
 
@@ -105,6 +106,7 @@ def call(repo, run_dir, folders, monkeypatch):
         prompt: str = "Rebut this.\n",
         review: Path | None = None,
         shared: tuple = (),
+        minutes: int | None = None,
         **env: str,
     ):
         env = {
@@ -115,6 +117,7 @@ def call(repo, run_dir, folders, monkeypatch):
         }
         for key, value in env.items():
             monkeypatch.setenv(key, value)
+        limit = {} if minutes is None else {"minutes": minutes}
         return claude.turn(
             prompt,
             repo.path,
@@ -124,6 +127,7 @@ def call(repo, run_dir, folders, monkeypatch):
             extra,
             review=review,
             shared=shared,
+            **limit,
         )
 
     return run
@@ -396,14 +400,30 @@ def test_a_turn_that_may_have_run_is_uncertain(run_dir, call, case, message):
     assert not (run_dir / "response.md").exists()
 
 
-def test_a_timeout_kills_claude_and_is_uncertain(
-    repo, call, monkeypatch, process_gone
+@pytest.mark.parametrize("minutes, words", [(1, "1 minute"), (2, "2 minutes")])
+def test_a_timeout_kills_claude_at_its_limit_and_is_uncertain(
+    repo, call, monkeypatch, process_gone, minutes, words
 ):
     pids = repo.tmp / "pids"
-    monkeypatch.setattr(claude, "TIMEOUT_SECONDS", 1)
-    with pytest.raises(claude.CallUncertain, match="timed out"):
-        call("timeout", FAKE_CLAUDE_PIDS=str(pids))
+    monkeypatch.setenv("XREVIEW_TEST_MINUTE_SECONDS", "0.25")
+    began = time.monotonic()
+    with pytest.raises(claude.CallUncertain) as caught:
+        call("timeout", minutes=minutes, FAKE_CLAUDE_PIDS=str(pids))
+    # The fake sleeps 60 seconds.
+    assert time.monotonic() - began < 10
+    assert str(caught.value) == (
+        f"Claude timed out after {words} and was killed. It may have "
+        "finished its turn first."
+    )
     assert process_gone(int(pids.read_text()))
+
+
+def test_a_turn_given_no_limit_gets_60_minutes(call, monkeypatch):
+    monkeypatch.setenv("XREVIEW_TEST_MINUTE_SECONDS", "0.02")
+    began = time.monotonic()
+    with pytest.raises(claude.CallUncertain, match="after 60 minutes "):
+        call("timeout")
+    assert time.monotonic() - began >= 1.2
 
 
 def test_claude_missing_is_failed_with_setup_instructions(repo, call):
@@ -531,15 +551,25 @@ def managed(repo, monkeypatch) -> Path:
 
 @pytest.fixture
 def preflight(repo, run_dir, folders, managed, monkeypatch):
-    def run(case: str = "ok"):
+    def run(case: str = "ok", **limit: int):
         monkeypatch.setenv("PATH", repo.env["PATH"])
         monkeypatch.setenv("FAKE_CLAUDE_CASE", case)
         monkeypatch.setenv(
             "FAKE_CLAUDE_LOG", str(repo.tmp / "claude-calls.jsonl")
         )
-        claude.preflight(repo.path, run_dir)
+        claude.preflight(repo.path, run_dir, **limit)
 
     return run
+
+
+def test_the_setup_check_is_killed_at_the_limit_its_given(
+    preflight, monkeypatch
+):
+    monkeypatch.setenv("XREVIEW_TEST_MINUTE_SECONDS", "0.25")
+    began = time.monotonic()
+    with pytest.raises(claude.CallUncertain, match="after 1 minute and"):
+        preflight("timeout", minutes=1)
+    assert time.monotonic() - began < 10
 
 
 def test_the_setup_check_runs_a_command_in_an_unsaved_turn(
@@ -761,12 +791,18 @@ def test_the_finish_half_reads_how_the_turn_ended(
 ):
     from xreview import procs
 
-    monkeypatch.setattr(claude, "TIMEOUT_SECONDS", 1)
+    monkeypatch.setenv("XREVIEW_TEST_MINUTE_SECONDS", "1")
     monkeypatch.setenv("PATH", repo.env["PATH"])
     monkeypatch.setenv("FAKE_CLAUDE_CASE", case)
     with procs.Calls() as calls:
         started = claude.launch(
-            calls, "Rebut this.\n", repo.path, run_dir, SESSION, True
+            calls,
+            "Rebut this.\n",
+            repo.path,
+            run_dir,
+            SESSION,
+            True,
+            minutes=1,
         )
         calls.wait()
     with pytest.raises(error, match=message):

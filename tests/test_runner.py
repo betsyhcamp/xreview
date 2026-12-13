@@ -452,6 +452,52 @@ def test_a_reviewer_killed_with_its_runner_leaves_the_step_uncertain(
     assert review.headings()[-1] == "Step 5 — Claude final plan"
 
 
+def test_a_reviewer_left_running_is_waited_for_only_until_its_limit(
+    review, process_gone
+):
+    limit = {"XREVIEW_TEST_MINUTE_SECONDS": "0.1"}  # 60 minutes: 6 seconds
+    sleeps = {"FAKE_CLAUDE_SLEEPS": json.dumps({"plan": 15})}
+    runner = review.background(**limit, **sleeps)
+    reviewer = review.wait_for_reviewer("run:plan")
+    kill(runner.pid)
+    runner.wait()
+    result = review.run(**limit, **sleeps)
+    assert result.returncode == 4, result.stderr
+    assert "from an earlier run; waiting for it to finish" in result.stderr
+    assert "Step 5 — Claude final plan may have run" in result.stderr
+    assert process_gone(reviewer)
+
+
+# --- time limits -------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "who, sleeps, heading",
+    [
+        (
+            "Claude",
+            {"FAKE_CLAUDE_SLEEPS": json.dumps({"plan": 30})},
+            "Step 5 — Claude final plan",
+        ),
+        (
+            "Codex",
+            {"FAKE_CODEX_SLEEPS": json.dumps({"codex-response": 30})},
+            "Step 4 — Codex response",
+        ),
+    ],
+)
+def test_a_step_past_the_default_limit_is_killed_and_says_60_minutes(
+    review, who, sleeps, heading
+):
+    result = review.run(XREVIEW_TEST_MINUTE_SECONDS="0.1", **sleeps)
+    assert result.returncode == 4, result.stderr
+    assert (
+        f"{who} timed out after 60 minutes and was killed. It may have "
+        "finished its turn first."
+    ) in result.stderr
+    assert f"## {heading} (UNCERTAIN)" in review.transcript()
+
+
 def test_a_stop_signal_kills_the_reviewer_and_leaves_the_step_uncertain(
     review, process_gone
 ):

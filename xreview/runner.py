@@ -371,6 +371,10 @@ class Runner:
             self.st["steps"].pop("run:setup-check", None)
         self.save()
 
+    def timeout_minutes(self) -> int:
+        """Each reviewer call's time limit."""
+        return procs.DEFAULT_MINUTES
+
     def resent(self, prompt: str) -> str:
         return join(self.template("runner/resend-note"), prompt)
 
@@ -427,7 +431,7 @@ class Runner:
                 procs.wait_for_other(
                     pid,
                     started,
-                    rec["began"] + module.TIMEOUT_SECONDS,
+                    rec["began"] + procs.seconds(self.timeout_minutes()),
                     module.PROGRESS_SECONDS,
                     lambda elapsed: module.report_progress(run_dir, elapsed),
                 )
@@ -539,6 +543,7 @@ class Runner:
                     where,
                     expected,
                     self.recorder(rec),
+                    self.timeout_minutes(),
                 )
             except codex.CallFailed as exc:
                 self.fail(rec, run_dir, exc, codex.DISPLAY_NAME)
@@ -670,6 +675,7 @@ class Runner:
                     model=runs["model"] or runs["reported"],
                     effort=runs["effort"],
                     choices=runs["choices"],
+                    minutes=self.timeout_minutes(),
                 )
             except (claude.CallFailed, claude.CallUncertain) as exc:
                 self.fail(rec, run_dir, exc, claude.DISPLAY_NAME)
@@ -835,6 +841,7 @@ class Runner:
                 runs["model"],
                 runs["effort"],
                 runs["choices"],
+                self.timeout_minutes(),
             )
         except (claude.CallFailed, claude.CallUncertain) as exc:
             rec["status"] = FAILED
