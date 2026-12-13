@@ -562,7 +562,8 @@ class Runner:
             try:
                 session, reply = codex.finish(call, where, expected)
             except (codex.CallFailed, codex.CallUncertain) as exc:
-                self.fail(rec, run_dir, exc, codex.DISPLAY_NAME)
+                error = with_more_time(exc, call, resumes=False)
+                self.fail(rec, run_dir, error, codex.DISPLAY_NAME)
             crash(f"{key}:after")
             return self.codex_accept(rec, session, reply)
 
@@ -694,7 +695,9 @@ class Runner:
             try:
                 text = claude.finish(call, where, session)
             except (claude.CallFailed, claude.CallUncertain) as exc:
-                self.fail(rec, run_dir, exc, claude.DISPLAY_NAME)
+                # Only a later turn's retry resumes Session B's session.
+                error = with_more_time(exc, call, resumes=not first)
+                self.fail(rec, run_dir, error, claude.DISPLAY_NAME)
             crash(f"{key}:after")
             return self.claude_accept(rec, text)
 
@@ -1734,6 +1737,28 @@ class Runner:
         else:
             what = "with no open decisions"
         print(f"The review is at a stop, {what}. Report: {report}")
+
+
+def more_time(resumes: bool) -> str:
+    """How to give a timed-out review step more time, and, for Session B's
+    later turns, what a retry keeps."""
+    text = (
+        "To give it more time, retry with `--timeout <minutes>`, up to "
+        f"{procs.MAX_MINUTES}."
+    )
+    if resumes:
+        text = (
+            "A retry resumes Claude's conversation, including the tool "
+            f"results from before it was killed. {text}"
+        )
+    return text
+
+
+def with_more_time(error: Exception, call: procs.Call, resumes: bool):
+    """error, ending with more_time() if its call timed out."""
+    if not call.timed_out:
+        return error
+    return type(error)(f"{error} {more_time(resumes)}")
 
 
 @contextlib.contextmanager
