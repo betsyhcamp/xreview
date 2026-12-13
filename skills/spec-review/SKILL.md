@@ -1,6 +1,6 @@
 ---
 description: Session A. Run a Claude and Codex review of a spec against the code it builds on, then carry your words to both reviewers at each stop.
-argument-hint: <spec-path> [--no-decision-rounds] [--claude-model <model>] [--claude-effort <level>]
+argument-hint: <spec-path> [--no-decision-rounds] [--claude-model <model>] [--claude-effort <level>] [--timeout <minutes>]
 disable-model-invocation: true
 allowed-tools: Bash(xreview *)
 ---
@@ -10,7 +10,7 @@ allowed-tools: Bash(xreview *)
 Spec: $0
 Arguments: $ARGUMENTS
 
-You are the session that wrote the spec under review. The review covers the spec against the code in this repository as it is now. If no spec path was passed to this command, ask the user for one and stop. There is no default. The options, after the spec path, are `--no-decision-rounds`, `--claude-model <model>` and `--claude-effort <level>`. If the arguments hold anything else, tell the user that, and stop.
+You are the session that wrote the spec under review. The review covers the spec against the code in this repository as it is now. If no spec path was passed to this command, ask the user for one and stop. There is no default. The options, after the spec path, are `--no-decision-rounds`, `--claude-model <model>`, `--claude-effort <level>` and `--timeout <minutes>`. If the arguments hold anything else, tell the user that, and stop.
 
 First run `xreview prompt --template shared/protocol` and follow it.
 

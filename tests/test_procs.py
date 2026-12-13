@@ -113,7 +113,7 @@ def test_a_call_alone_is_reported_as_it_starts(tmp_path):
             "the prompt\n",
             tmp_path,
             tmp_path,
-            timeout=10,
+            minutes=10,
             progress_every=10,
             progress=lambda _: None,
             on_start=lambda pid, started: seen.append((pid, started)),
@@ -136,6 +136,16 @@ def test_a_ps_that_cant_run_recognizes_no_process(monkeypatch, sleeper):
     assert procs.find("anything") is None
 
 
+# --- time limits -------------------------------------------------------------
+
+
+def test_a_minute_lasts_as_long_as_the_test_hook_says(monkeypatch):
+    monkeypatch.delenv("XREVIEW_TEST_MINUTE_SECONDS", raising=False)
+    assert procs.seconds(20) == 1200
+    monkeypatch.setenv("XREVIEW_TEST_MINUTE_SECONDS", "0.05")
+    assert procs.seconds(20) == pytest.approx(1.0)
+
+
 # --- several calls in one loop ----------------------------------------------
 
 
@@ -151,13 +161,13 @@ def folder(tmp_path, name: str):
     return path
 
 
-def start(calls, tmp_path, name, code, timeout=10, every=10, progress=None):
+def start(calls, tmp_path, name, code, minutes=10, every=10, progress=None):
     return calls.start(
         script(tmp_path, name, code),
         "",
         tmp_path,
         folder(tmp_path, f"run-{name}"),
-        timeout=timeout,
+        minutes=minutes,
         progress_every=every,
         progress=progress or (lambda _: None),
     )
@@ -175,7 +185,7 @@ def test_two_calls_are_reported_as_they_start_and_run_at_once(tmp_path):
                 "",
                 tmp_path,
                 folder(tmp_path, f"run-{name}"),
-                timeout=10,
+                minutes=10,
                 progress_every=10,
                 progress=lambda _: None,
                 on_start=lambda pid, started: seen.append((pid, started)),
@@ -198,12 +208,13 @@ def test_the_wait_ends_with_each_calls_exit_code(tmp_path):
 
 
 def test_a_call_past_its_own_limit_is_killed_while_the_other_runs_on(
-    tmp_path,
+    tmp_path, monkeypatch
 ):
+    monkeypatch.setenv("XREVIEW_TEST_MINUTE_SECONDS", "0.3")
     began = time.monotonic()
     with procs.Calls() as calls:
         stuck = start(
-            calls, tmp_path, "a", SLEEP.format(seconds=60, code=0), 0.3
+            calls, tmp_path, "a", SLEEP.format(seconds=60, code=0), 1
         )
         other = start(calls, tmp_path, "b", SLEEP.format(seconds=1.5, code=0))
         calls.wait()
@@ -244,7 +255,7 @@ def test_a_stop_signal_kills_every_group_and_raises_stopped(
                     "",
                     tmp_path,
                     folder(tmp_path, f"run-{name}"),
-                    timeout=30,
+                    minutes=30,
                     progress_every=30,
                     progress=lambda _: None,
                 )

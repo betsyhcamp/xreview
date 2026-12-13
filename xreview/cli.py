@@ -19,7 +19,7 @@ import shutil
 import subprocess
 import sys
 
-from . import runner, status, transcript
+from . import procs, runner, status, transcript
 from .providers import claude, codex
 
 TEMPLATES = Path(__file__).resolve().parents[1] / "templates"
@@ -660,6 +660,22 @@ def decision_numbers(text: str) -> list[int]:
     return list(dict.fromkeys(numbers))
 
 
+TIMEOUT_HELP = (
+    f"minutes each reviewer call may run, from 1 to {procs.MAX_MINUTES} "
+    f"(default: {procs.DEFAULT_MINUTES}); kept for later calls"
+)
+
+
+def minutes(text: str) -> int:
+    """A reviewer call's time limit, in whole minutes."""
+    if re.fullmatch(r"[0-9]+", text) and 1 <= int(text) <= procs.MAX_MINUTES:
+        return int(text)
+    raise argparse.ArgumentTypeError(
+        f"{text!r} isn't a whole number of minutes from 1 to "
+        f"{procs.MAX_MINUTES}."
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="xreview", description="Cross-model review runner."
@@ -707,6 +723,9 @@ def main(argv: list[str] | None = None) -> int:
         "--claude-effort",
         help="Session B's effort level (default: your Claude Code settings)",
     )
+    p.add_argument(
+        "--timeout", type=minutes, metavar="MINUTES", help=TIMEOUT_HELP
+    )
     p.set_defaults(
         run=lambda a: runner.run(
             a.name,
@@ -714,6 +733,7 @@ def main(argv: list[str] | None = None) -> int:
             a.no_decision_rounds,
             a.claude_model,
             a.claude_effort,
+            a.timeout,
         )
     )
 
@@ -735,6 +755,9 @@ def main(argv: list[str] | None = None) -> int:
             help="the developer's words, in inbox/ in the review folder",
         )
         p.add_argument("--retry-uncertain", action="store_true")
+        p.add_argument(
+            "--timeout", type=minutes, metavar="MINUTES", help=TIMEOUT_HELP
+        )
         if command == "ask-codex":
             p.add_argument(
                 "--decisions",
@@ -748,6 +771,7 @@ def main(argv: list[str] | None = None) -> int:
                 a.file,
                 a.retry_uncertain,
                 getattr(a, "decisions", None),
+                a.timeout,
             )
         )
 

@@ -452,6 +452,309 @@ def test_a_reviewer_killed_with_its_runner_leaves_the_step_uncertain(
     assert review.headings()[-1] == "Step 5 — Claude final plan"
 
 
+def test_a_reviewer_left_running_is_waited_for_only_until_its_limit(
+    review, process_gone
+):
+    limit = {"XREVIEW_TEST_MINUTE_SECONDS": "0.1"}  # 60 minutes: 6 seconds
+    sleeps = {"FAKE_CLAUDE_SLEEPS": json.dumps({"plan": 15})}
+    runner = review.background(**limit, **sleeps)
+    reviewer = review.wait_for_reviewer("run:plan")
+    kill(runner.pid)
+    runner.wait()
+    result = review.run(**limit, **sleeps)
+    assert result.returncode == 4, result.stderr
+    assert "from an earlier run; waiting for it to finish" in result.stderr
+    assert "Step 5 — Claude final plan may have run" in result.stderr
+    assert process_gone(reviewer)
+
+
+# --- time limits -------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "who, sleeps, heading",
+    [
+        (
+            "Claude",
+            {"FAKE_CLAUDE_SLEEPS": json.dumps({"plan": 30})},
+            "Step 5 — Claude final plan",
+        ),
+        (
+            "Codex",
+            {"FAKE_CODEX_SLEEPS": json.dumps({"codex-response": 30})},
+            "Step 4 — Codex response",
+        ),
+    ],
+)
+def test_a_step_past_the_default_limit_is_killed_and_says_60_minutes(
+    review, who, sleeps, heading
+):
+    result = review.run(XREVIEW_TEST_MINUTE_SECONDS="0.1", **sleeps)
+    assert result.returncode == 4, result.stderr
+    assert (
+        f"{who} timed out after 60 minutes and was killed. It may have "
+        "finished its turn first."
+    ) in result.stderr
+    assert f"## {heading} (UNCERTAIN)" in review.transcript()
+
+
+# Each limit test sets how long a minute lasts, so limits pass in seconds.
+MINUTE = "XREVIEW_TEST_MINUTE_SECONDS"
+
+
+def test_a_step_past_its_timeout_is_killed_and_a_retry_can_raise_it(review):
+    sleeps = {MINUTE: "0.1", "FAKE_CLAUDE_SLEEPS": json.dumps({"plan": 4})}
+    result = review.run("--timeout", "20", **sleeps)  # 2 seconds
+    assert result.returncode == 4, result.stderr
+    assert "Claude timed out after 20 minutes and was killed." in (
+        result.stderr
+    )
+    assert review.run_state()["timeout"] == 20
+    result = review.run("--retry-uncertain", "--timeout", "200", **sleeps)
+    assert result.returncode == 0, result.stderr
+    assert review.headings()[-1] == "Step 5 — Claude final plan"
+    assert review.run_state()["timeout"] == 200
+
+
+def test_a_later_command_uses_the_saved_limit(review):
+    limit = {MINUTE: "0.02"}  # 60 minutes: 1.2 seconds
+    result = review.run("--timeout", "200", **limit)  # 4 seconds
+    assert result.returncode == 0, result.stderr
+    sleeps = {"FAKE_CLAUDE_SLEEPS": json.dumps({"question-1": 2.5})}
+    result = ask(review, "ask-claude", 1, **limit, **sleeps)
+    assert result.returncode == 0, result.stderr
+    assert review.run_state()["timeout"] == 200
+
+
+def test_ask_codex_times_out_at_the_saved_limit(review):
+    limit = {MINUTE: "0.1"}
+    assert review.run("--timeout", "20", **limit).returncode == 0
+    sleeps = {"FAKE_CODEX_SLEEPS": json.dumps({"question-1-for-codex": 30})}
+    result = ask(review, "ask-codex", 1, **limit, **sleeps)
+    assert result.returncode == 4, result.stderr
+    assert "Codex timed out after 20 minutes and was killed." in (
+        result.stderr
+    )
+
+
+def test_the_setup_check_uses_the_limit_and_says_nothing_of_it(review):
+    sleeps = {
+        MINUTE: "0.1",
+        "FAKE_CLAUDE_SLEEPS": json.dumps({"setup-check": 30}),
+    }
+    result = review.run("--timeout", "20", **sleeps)
+    assert result.returncode == 3, result.stderr
+    assert "Claude timed out after 20 minutes and was killed." in (
+        result.stderr
+    )
+    assert "--timeout <minutes>" not in result.stderr
+    assert review.calls("codex") == []
+
+
+def test_a_run_state_without_a_limit_runs_with_60_minutes(review):
+    cases = {"FAKE_CLAUDE_CASES": json.dumps({"plan": "error_after_work"})}
+    assert review.run("--timeout", "20", **cases).returncode == 4
+    st = review.run_state()
+    del st["timeout"]  # as a review started on 0.5.0 left it
+    (review.path / "run-state.json").write_text(json.dumps(st))
+    sleeps = {MINUTE: "0.1", "FAKE_CLAUDE_SLEEPS": json.dumps({"plan": 4})}
+    result = review.run("--retry-uncertain", **sleeps)
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize(
+    "flags, code",
+    [((), 4), (("--timeout", "200"), 0)],
+    ids=["saved", "raised"],
+)
+def test_a_reviewer_left_running_is_waited_for_until_the_saved_limit(
+    review, flags, code
+):
+    limit = {MINUTE: "0.1"}
+    sleeps = {"FAKE_CLAUDE_SLEEPS": json.dumps({"plan": 4})}
+    runner = review.background("--timeout", "20", **limit, **sleeps)
+    review.wait_for_reviewer("run:plan")
+    kill(runner.pid)
+    runner.wait()
+    result = review.run(*flags, **limit, **sleeps)
+    assert result.returncode == code, result.stderr
+    assert "from an earlier run; waiting for it to finish" in result.stderr
+
+
+@pytest.mark.parametrize(
+    "kind", ["ask-claude", "ask-codex", "rank", "finalize"]
+)
+@pytest.mark.parametrize("given", ["1", "240"])
+def test_a_stop_commands_limit_is_saved_though_it_comes_before_the_stop(
+    review, kind, given
+):
+    result = ask(review, kind, 1, WORDS, "--timeout", given)
+    assert result.returncode == 1
+    assert "hasn't reached its first stop" in result.stderr
+    assert review.run_state()["timeout"] == int(given)
+    assert review.counts() == (0, 0)
+
+
+@pytest.mark.parametrize("given", ["0", "241", "1.5", "abc", "90m"])
+def test_a_limit_that_isnt_whole_minutes_from_1_to_240_is_a_usage_error(
+    review, given
+):
+    result = review.run("--timeout", given)
+    assert result.returncode == 2
+    assert (
+        "xreview run: error: argument --timeout: "
+        f"'{given}' isn't a whole number of minutes from 1 to 240."
+    ) in result.stderr
+    assert not (review.path / "run-state.json").exists()
+    assert review.counts() == (0, 0)
+
+
+@pytest.mark.parametrize("command", ["prepare", "check", "status"])
+def test_commands_that_call_no_reviewer_dont_take_a_limit(review, command):
+    result = review.xreview(command, review.name, "--timeout", "90")
+    assert result.returncode == 2
+    assert "unrecognized arguments: --timeout 90" in result.stderr
+
+
+def test_runs_limit_is_saved_though_the_run_stops_before_any_call(
+    repo, review
+):
+    (repo.path / "a.txt").write_text("edited\n")
+    result = review.run("--timeout", "90")
+    assert result.returncode == 1
+    assert review.run_state()["timeout"] == 90
+
+
+HELP = (
+    "minutes each reviewer call may run, from 1 to 240 (default: 60); kept "
+    "for later calls"
+)
+
+
+@pytest.mark.parametrize(
+    "command", ["run", "ask-claude", "ask-codex", "rank", "finalize"]
+)
+def test_each_command_that_calls_a_reviewer_takes_a_limit(review, command):
+    result = review.xreview(command, "--help")
+    assert result.returncode == 0
+    assert HELP in " ".join(result.stdout.split())
+
+
+# What a timed-out call's message adds (spec Appendix A.2).
+MORE_TIME = (
+    "To give it more time, retry with `--timeout <minutes>`, up to 240."
+)
+RESUMES = (
+    "A retry resumes Claude's conversation, including the tool results from "
+    "before it was killed. " + MORE_TIME
+)
+
+
+def timed_out(who: str) -> str:
+    return (
+        f"{who} timed out after 60 minutes and was killed. It may have "
+        "finished its turn first."
+    )
+
+
+def test_a_timed_out_later_turn_says_a_retry_resumes_it(review):
+    sleeps = {
+        MINUTE: "0.1",
+        "FAKE_CLAUDE_SLEEPS": json.dumps({"rebuttal": 30}),
+    }
+    result = review.run(**sleeps)
+    assert result.returncode == 4, result.stderr
+    summary = f"Claude call is uncertain: {timed_out('Claude')} {RESUMES}"
+    assert result.stderr.endswith(
+        f"xreview: {summary}\n\n"
+        f"Diagnostics: `.reviews/{review.name}/runs/04-claude-rebuttal/`\n"
+        "The transcript has an (UNCERTAIN) section for run 04.\n"
+    )
+    assert re.search(
+        r"## Step 3 — Claude rebuttal \(UNCERTAIN\)\n_[^\n]+_\n\n"
+        + re.escape(f"{summary}\n\nDiagnostics:"),
+        review.transcript(),
+    )
+
+
+def test_a_timed_out_question_for_claude_says_a_retry_resumes_it(review):
+    limit = {MINUTE: "0.1"}
+    assert review.run(**limit).returncode == 0
+    sleeps = {"FAKE_CLAUDE_SLEEPS": json.dumps({"question-1": 30})}
+    result = ask(review, "ask-claude", 1, **limit, **sleeps)
+    assert result.returncode == 4, result.stderr
+    assert f"{timed_out('Claude')} {RESUMES}\n\n" in result.stderr
+
+
+def test_a_timed_out_own_review_says_how_to_give_more_time_not_resume(review):
+    sleeps = {
+        MINUTE: "0.1",
+        "FAKE_CLAUDE_SLEEPS": json.dumps({"own-review": 30}),
+    }
+    result = review.run(**sleeps)
+    assert result.returncode == 4, result.stderr
+    assert f"{timed_out('Claude')} {MORE_TIME}\n\nDiagnostics:" in (
+        result.stderr
+    )
+    assert "A retry resumes" not in result.stderr
+    assert result.stderr.rstrip("\n").endswith(KEPT_CODEX)
+
+
+@pytest.mark.parametrize("step", ["review", "question"])
+def test_a_timed_out_codex_call_says_how_to_give_more_time(review, step):
+    limit = {MINUTE: "0.1"}
+    if step == "review":
+        sleeps = {"FAKE_CODEX_SLEEPS": json.dumps({"codex-review": 30})}
+        result = review.run(**limit, **sleeps)
+    else:
+        assert review.run(**limit).returncode == 0
+        sleeps = {
+            "FAKE_CODEX_SLEEPS": json.dumps({"question-1-for-codex": 30})
+        }
+        result = ask(review, "ask-codex", 1, **limit, **sleeps)
+    assert result.returncode == 4, result.stderr
+    assert f"{timed_out('Codex')} {MORE_TIME}\n\nDiagnostics:" in (
+        result.stderr
+    )
+    assert "A retry resumes" not in result.stderr
+
+
+@pytest.mark.parametrize(
+    "key, sleeps",
+    [
+        ("run:plan", {"FAKE_CLAUDE_SLEEPS": json.dumps({"plan": 30})}),
+        (
+            "run:codex-response",
+            {"FAKE_CODEX_SLEEPS": json.dumps({"codex-response": 30})},
+        ),
+    ],
+)
+def test_a_call_killed_by_a_stop_signal_says_nothing_of_more_time(
+    review, key, sleeps
+):
+    runner = review.background(**sleeps)
+    review.wait_for_reviewer(key)
+    runner.send_signal(signal.SIGTERM)
+    _, stderr = runner.communicate(timeout=15)
+    assert runner.returncode == 4, stderr
+    assert "stopped (SIGTERM)" in stderr
+    assert "--timeout" not in stderr
+
+
+def test_a_call_both_timed_out_and_stopped_gets_no_more_time_lines():
+    from types import SimpleNamespace
+
+    from xreview import procs, runner
+
+    # A stop that lands while a timed-out call is being killed marks both.
+    call = SimpleNamespace(timed_out=True, stopped="SIGTERM")
+    error = procs.CallUncertain(
+        "The runner was stopped (SIGTERM) and Claude was killed. It may have "
+        "finished its turn first."
+    )
+    assert runner.with_more_time(error, call, resumes=True) is error
+
+
 def test_a_stop_signal_kills_the_reviewer_and_leaves_the_step_uncertain(
     review, process_gone
 ):

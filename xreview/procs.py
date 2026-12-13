@@ -21,6 +21,20 @@ from typing import Callable
 STOP_SIGNALS = (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)
 POLL_SECONDS = 0.05  # for our own children, which poll() checks cheaply
 OTHER_POLL_SECONDS = 1.0  # for another runner's child, which needs ps
+DEFAULT_MINUTES = 60  # each reviewer call's limit, unless the review sets one
+MAX_MINUTES = 240
+
+
+def seconds(minutes: float) -> float:
+    """minutes in seconds. XREVIEW_TEST_MINUTE_SECONDS sets a minute's
+    length for tests."""
+    length = float(os.environ.get("XREVIEW_TEST_MINUTE_SECONDS") or 60)
+    return minutes * length
+
+
+def in_words(minutes: int) -> str:
+    """Such as "1 minute" or "60 minutes"."""
+    return f"{minutes} minute{'' if minutes == 1 else 's'}"
 
 
 class CallFailed(Exception):
@@ -55,12 +69,13 @@ class Call:
     def __init__(
         self,
         proc: subprocess.Popen,
-        timeout: float,
+        minutes: float,
         progress_every: float,
         progress: Callable[[float], None],
     ):
         self.proc = proc
-        self.timeout = timeout
+        self.minutes = minutes
+        self.timeout = seconds(minutes)
         self.progress_every = progress_every
         self.progress = progress
         self.began = self.reported = time.monotonic()
@@ -115,7 +130,7 @@ class Calls:
         cwd: Path,
         run_dir: Path,
         *,
-        timeout: float,
+        minutes: float,
         progress_every: float,
         progress: Callable[[float], None],
         env: dict[str, str] | None = None,
@@ -126,7 +141,8 @@ class Calls:
         The prompt is written to run_dir/prompt.md and fed to stdin from
         there; stdout and stderr go to events.jsonl and stderr.txt.
         on_start gets the process ID and start time as soon as the process
-        exists. timeout, progress_every and progress are this call's own.
+        exists. minutes, its time limit, progress_every and progress are
+        this call's own.
         """
         (run_dir / "prompt.md").write_text(prompt, encoding="utf-8")
         with (
@@ -143,7 +159,7 @@ class Calls:
                 stderr=err,
                 start_new_session=True,
             )
-        call = Call(proc, timeout, progress_every, progress)
+        call = Call(proc, minutes, progress_every, progress)
         self.calls.append(call)
         if on_start:
             on_start(proc.pid, identity(proc.pid))

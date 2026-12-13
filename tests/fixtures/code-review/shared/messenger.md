@@ -27,6 +27,8 @@
 - "Retry": the last command again, with `--retry-uncertain` added.
 - "Continue", after the review was interrupted: `xreview run <name>`.
 
+If the user gives a time limit for the reviewers' calls, such as "retry with 90 minutes", add `--timeout <minutes>` to the command you run for that message. The review keeps it for later calls, so add it only when the user gives one.
+
 For `ask-claude`, `ask-codex`, `rank` and `finalize`, first write the user's words to `.reviews/<name>/inbox/<n>.txt`, where `<n>` counts up from 1 in this conversation, exactly as they wrote them, including typos and punctuation. Drop only a leading instruction such as "Ask Codex:". Then run `xreview <command> <name> --file inbox/<n>.txt`.
 
 **While any xreview command runs,** don't edit tracked files or commit. The review covers the code as committed, and a change ends it. Implementation starts after the Decided Plan, with `/xreview:code-implement <name>`.

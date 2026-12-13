@@ -52,18 +52,21 @@ def lines_for(job: runner.Runner) -> list[str]:
         (r for r in steps if r["status"] == runner.LAUNCHED),
         key=lambda r: r["began"],
     )
+    limit = job.timeout_minutes()
     if working and len(launched) > 1:
         lines.append(f"Review {job.name}: working on {len(launched)} steps.")
         for rec in launched:
             took = duration(time.time() - rec["began"])
             lines.append(
-                f"  {rec['label']}, {took} so far. {progress(job, rec)}"
+                f"  {rec['label']}, {took} so far, of a {limit}-minute "
+                f"limit. {progress(job, rec)}"
             )
     elif working and launched:
         rec = launched[-1]
         took = duration(time.time() - rec["began"])
         lines.append(
-            f"Review {job.name}: working on {rec['label']}, {took} so far."
+            f"Review {job.name}: working on {rec['label']}, {took} so far, "
+            f"of a {limit}-minute limit."
         )
         lines.append(progress(job, rec))
     elif working:

@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 import re
+import time
 
 import pytest
 
@@ -35,6 +36,7 @@ def call(repo, run_dir, monkeypatch):
         case: str = "ok",
         session: str | None = None,
         prompt: str = "Review this.\n",
+        minutes: int | None = None,
         **env: str,
     ):
         env = {
@@ -45,9 +47,10 @@ def call(repo, run_dir, monkeypatch):
         }
         for key, value in env.items():
             monkeypatch.setenv(key, value)
+        limit = {} if minutes is None else {"minutes": minutes}
         if session:
-            return codex.resume(session, prompt, repo.path, run_dir)
-        return codex.start(prompt, repo.path, run_dir)
+            return codex.resume(session, prompt, repo.path, run_dir, **limit)
+        return codex.start(prompt, repo.path, run_dir, **limit)
 
     return run
 
@@ -148,15 +151,40 @@ def test_a_refused_second_writer_is_failed(call):
         call("active_writer", session=SESSION)
 
 
-def test_timeout_kills_the_process_group(
-    repo, call, monkeypatch, process_gone
+@pytest.mark.parametrize(
+    "session, minutes, words",
+    [(None, 1, "1 minute"), (None, 2, "2 minutes"), (SESSION, 1, "1 minute")],
+    ids=["start-1", "start-2", "resume-1"],
+)
+def test_a_timeout_at_the_calls_limit_kills_the_process_group(
+    repo, call, monkeypatch, process_gone, session, minutes, words
 ):
     pids = repo.tmp / "pids"
-    monkeypatch.setattr(codex, "TIMEOUT_SECONDS", 1)
-    with pytest.raises(codex.CallUncertain, match="timed out"):
-        call("timeout", FAKE_CODEX_PIDS=str(pids))
+    monkeypatch.setenv("XREVIEW_TEST_MINUTE_SECONDS", "0.25")
+    began = time.monotonic()
+    with pytest.raises(codex.CallUncertain) as caught:
+        call(
+            "timeout",
+            session=session,
+            minutes=minutes,
+            FAKE_CODEX_PIDS=str(pids),
+        )
+    # The fake sleeps 60 seconds.
+    assert time.monotonic() - began < 10
+    assert str(caught.value) == (
+        f"Codex timed out after {words} and was killed. It may have "
+        "finished its turn first."
+    )
     for pid in map(int, pids.read_text().split()):
         assert process_gone(pid), f"process {pid} survived"
+
+
+def test_a_call_given_no_limit_gets_60_minutes(call, monkeypatch):
+    monkeypatch.setenv("XREVIEW_TEST_MINUTE_SECONDS", "0.02")
+    began = time.monotonic()
+    with pytest.raises(codex.CallUncertain, match="after 60 minutes "):
+        call("timeout")
+    assert time.monotonic() - began >= 1.2
 
 
 def test_progress_lines_show_only_time_and_commands_run(
@@ -206,11 +234,13 @@ def test_the_finish_half_reads_how_the_call_ended(
 ):
     from xreview import procs
 
-    monkeypatch.setattr(codex, "TIMEOUT_SECONDS", 1)
+    monkeypatch.setenv("XREVIEW_TEST_MINUTE_SECONDS", "1")
     monkeypatch.setenv("PATH", repo.env["PATH"])
     monkeypatch.setenv("FAKE_CODEX_CASE", case)
     with procs.Calls() as calls:
-        started = codex.launch(calls, "Review this.\n", repo.path, run_dir)
+        started = codex.launch(
+            calls, "Review this.\n", repo.path, run_dir, minutes=1
+        )
         calls.wait()
     if error is None:
         assert codex.finish(started, run_dir) == (SESSION, RESPONSE)

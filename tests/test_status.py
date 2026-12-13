@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 
+import pytest
+
 from test_runner import SESSION, Review, with_decisions
 
 from xreview.providers import claude
@@ -27,18 +29,23 @@ def test_a_prepared_review_isnt_started(repo):
 def test_while_a_step_runs_it_shows_the_step_and_the_reviewers_progress(
     repo,
 ):
+    import re
+
     review = Review(repo)
     runner = review.background(
+        "--timeout",
+        "20",
         FAKE_CODEX_CASE="commands",
         FAKE_CODEX_SLEEPS=json.dumps({"codex-response": 3}),
     )
     review.wait_for_reviewer("run:codex-response")
     lines = status(review)
     runner.wait(timeout=30)
-    assert lines[0].startswith(
-        f"Review {review.name}: working on Step 4 — Codex response, "
-    )
-    assert lines[0].endswith(" so far.")
+    assert re.fullmatch(
+        rf"Review {re.escape(review.name)}: working on Step 4 — Codex "
+        r"response, \d+s so far, of a 20-minute limit\.",
+        lines[0],
+    ), lines[0]
     assert lines[1] == "Codex: 0 commands run. Last: none yet"
     assert "  Step 2 — Codex review, 0s" in lines
     assert not any("claude --resume" in line for line in lines)
@@ -105,7 +112,10 @@ def test_a_failed_step_says_what_to_say(repo):
     )
 
 
-def test_two_running_steps_each_show_their_own_time_and_progress(repo):
+@pytest.mark.parametrize("saved, limit", [(None, 60), (90, 90)])
+def test_two_running_steps_each_show_their_own_time_and_progress(
+    repo, saved, limit
+):
     import os
     import re
     import time
@@ -172,19 +182,22 @@ def test_two_running_steps_each_show_their_own_time_and_progress(repo):
         "dropped": [],
         "held": None,
     }
+    if saved:
+        state["timeout"] = saved
     (review.path / "run-state.json").write_text(json.dumps(state))
     me = {"pid": os.getpid(), "started": procs.identity(os.getpid())}
     (review.path / "run.lock").write_text(json.dumps(me))
     lines = status(review)
     assert lines[0] == f"Review {review.name}: working on 2 steps."
     assert re.fullmatch(
-        r"  Step 2 — Codex review, 1m 4\ds so far\. Codex: 2 commands run\. "
-        r"Last: rg -n retry; ls",
+        r"  Step 2 — Codex review, 1m 4\ds so far, of a "
+        rf"{limit}-minute limit\. Codex: 2 commands run\. Last: rg -n retry; "
+        r"ls",
         lines[1],
     ), lines[1]
     assert re.fullmatch(
-        r"  Step 2 — Claude's own review, 1\ds so far\. "
-        r"Claude: 1 tool calls\. Last: Read a\.txt",
+        r"  Step 2 — Claude's own review, 1\ds so far, of a "
+        rf"{limit}-minute limit\. Claude: 1 tool calls\. Last: Read a\.txt",
         lines[2],
     ), lines[2]
 

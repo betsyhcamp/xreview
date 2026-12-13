@@ -29,7 +29,6 @@ from typing import Callable
 from .. import procs
 
 DISPLAY_NAME = "Claude"
-TIMEOUT_SECONDS = 40 * 60
 PROGRESS_SECONDS = 30
 TOOLS = "Read,Grep,Glob,Bash,WebFetch,WebSearch"
 ALLOWED_TOOLS = "Read,Grep,Glob,WebFetch,WebSearch"
@@ -512,13 +511,15 @@ def turn(
     model: str | None = None,
     effort: str | None = None,
     choices: dict | None = None,
+    minutes: int = procs.DEFAULT_MINUTES,
 ) -> str:
     """Send one message to Session B and return its final message, which
     is also saved as run_dir/response.md. first starts the session.
     review is the review's folder, so its sibling reviews are blocked;
     shared are paths the handoff or the developer named, which stay
     readable. model and effort are the review's, if set; choices are the
-    developer's model choices copied for the review."""
+    developer's model choices copied for the review. The turn is killed
+    after minutes."""
     call = procs.alone(
         lambda calls: launch(
             calls,
@@ -534,6 +535,7 @@ def turn(
             model,
             effort,
             choices,
+            minutes,
         )
     )
     return finish(call, run_dir, session)
@@ -553,6 +555,7 @@ def launch(
     model: str | None = None,
     effort: str | None = None,
     choices: dict | None = None,
+    minutes: int = procs.DEFAULT_MINUTES,
 ) -> procs.Call:
     """Start one turn in calls, as turn() describes, with its settings file
     written first. finish() reads the turn once it has ended."""
@@ -569,6 +572,7 @@ def launch(
         repo,
         run_dir,
         on_start,
+        minutes,
     )
 
 
@@ -588,6 +592,7 @@ def begin(
     repo: Path,
     run_dir: Path,
     on_start: OnStart,
+    minutes: int = procs.DEFAULT_MINUTES,
 ) -> procs.Call:
     try:
         return calls.start(
@@ -595,7 +600,7 @@ def begin(
             prompt,
             repo,
             run_dir,
-            timeout=TIMEOUT_SECONDS,
+            minutes=minutes,
             progress_every=PROGRESS_SECONDS,
             progress=lambda elapsed: report_progress(run_dir, elapsed),
             env=environment(),
@@ -615,15 +620,23 @@ def ended(call: procs.Call) -> None:
         )
     if call.timed_out:
         raise CallUncertain(
-            f"Claude timed out after {TIMEOUT_SECONDS // 60} minutes and "
+            f"Claude timed out after {procs.in_words(call.minutes)} and "
             "was killed. It may have finished its turn first."
         )
 
 
-def execute(argv: list[str], prompt: str, repo: Path, run_dir: Path) -> None:
+def execute(
+    argv: list[str],
+    prompt: str,
+    repo: Path,
+    run_dir: Path,
+    minutes: int = procs.DEFAULT_MINUTES,
+) -> None:
     ended(
         procs.alone(
-            lambda calls: begin(calls, argv, prompt, repo, run_dir, None)
+            lambda calls: begin(
+                calls, argv, prompt, repo, run_dir, None, minutes
+            )
         )
     )
 
@@ -634,6 +647,7 @@ def preflight(
     model: str | None = None,
     effort: str | None = None,
     choices: dict | None = None,
+    minutes: int = procs.DEFAULT_MINUTES,
 ) -> str | None:
     """One unsaved turn with Session B's flags, to show before the review
     starts that the sandbox runs a shell command and the mode is Auto.
@@ -665,6 +679,7 @@ def preflight(
         prompt,
         repo,
         run_dir,
+        minutes,
     )
     events = read_events(run_dir)
     if not any(e.get("type") == "system" for e in events):
