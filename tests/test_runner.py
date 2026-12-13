@@ -741,6 +741,20 @@ def test_a_call_killed_by_a_stop_signal_says_nothing_of_more_time(
     assert "--timeout" not in stderr
 
 
+def test_a_call_both_timed_out_and_stopped_gets_no_more_time_lines():
+    from types import SimpleNamespace
+
+    from xreview import procs, runner
+
+    # A stop that lands while a timed-out call is being killed marks both.
+    call = SimpleNamespace(timed_out=True, stopped="SIGTERM")
+    error = procs.CallUncertain(
+        "The runner was stopped (SIGTERM) and Claude was killed. It may have "
+        "finished its turn first."
+    )
+    assert runner.with_more_time(error, call, resumes=True) is error
+
+
 def test_a_stop_signal_kills_the_reviewer_and_leaves_the_step_uncertain(
     review, process_gone
 ):

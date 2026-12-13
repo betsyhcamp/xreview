@@ -1755,8 +1755,9 @@ def more_time(resumes: bool) -> str:
 
 
 def with_more_time(error: Exception, call: procs.Call, resumes: bool):
-    """error, ending with more_time() if its call timed out."""
-    if not call.timed_out:
+    """error, ending with more_time() if its call timed out and no stop
+    signal killed it."""
+    if not call.timed_out or call.stopped:
         return error
     return type(error)(f"{error} {more_time(resumes)}")
 
