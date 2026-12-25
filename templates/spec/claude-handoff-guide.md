@@ -15,5 +15,6 @@ history with this work. Include:
   such as rules for how documents are written, quoted word for word. The
   session won't see the developer's own `CLAUDE.md`.
 
-End with: "Read these now. Don't change any files. The reviewer's
-feedback will follow." Output only the handoff itself, with no preamble.
+End with: "Read these now. Don't change any files in the repo, or the
+spec. The reviewer's feedback will follow." Output only the handoff
+itself, with no preamble.
