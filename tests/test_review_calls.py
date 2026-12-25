@@ -16,8 +16,15 @@ import time
 
 import pytest
 
-from test_runner import SESSION, XREVIEW, Review
+from test_runner import (
+    SESSION,
+    XREVIEW,
+    Review,
+    expected_testplan_checks,
+    resend_note,
+)
 from xreview import cli
+from xreview.runner import join
 
 # Run 01 is Claude's setup check, so Codex's review is run 02.
 FIRST = "02-step-2-codex-review"
@@ -38,12 +45,14 @@ def with_codex(case: str, step: str = "codex-review") -> dict[str, str]:
     return {"FAKE_CODEX_CASES": json.dumps({step: case})}
 
 
-def test_the_reviewer_prompt_goes_unchanged_and_both_sides_are_recorded(
-    review,
-):
+def test_the_first_message_goes_whole_and_both_sides_are_recorded(review):
+    """Part of Codex's first message sent or recorded, or a side unsaved."""
     result = review.run()
     assert result.returncode == 0, result.stderr
-    prompt = (review.path / "reviewer-prompt.md").read_text()
+    prompt = join(
+        (review.path / "reviewer-prompt.md").read_text(),
+        expected_testplan_checks(review),
+    )
     assert review.calls("codex")[0]["stdin"] == prompt
     assert session(review) == SESSION
     run = review.path / "runs" / FIRST
@@ -167,6 +176,17 @@ def test_an_unreadable_result_is_recorded_as_uncertain_and_exits_4(review):
     assert "## Step 2 — Codex review (UNCERTAIN)" in text
     assert "(FAILED)" not in text
     assert session(review) is None
+
+
+def test_a_resent_first_review_keeps_the_test_plan_checks(review):
+    """The checks dropped when Codex's first review is sent again."""
+    assert review.run(**with_codex("incomplete")).returncode == 4
+    result = review.run("--retry-uncertain")
+    assert result.returncode == 0, result.stderr
+    prompt = (review.path / "reviewer-prompt.md").read_text()
+    assert review.calls("codex")[1]["stdin"] == join(
+        resend_note(), prompt, expected_testplan_checks(review)
+    )
 
 
 def test_a_turn_codex_reports_as_failed_is_retried_by_a_plain_rerun(review):
