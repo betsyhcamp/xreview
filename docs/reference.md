@@ -4,7 +4,7 @@
 
 ```text
 .reviews/<name>/
-├── state.json              # review type, base or spec, branch, reviewed head, Codex session ID
+├── state.json              # review type, base or spec, test plan, branch, reviewed head, Codex session ID
 ├── spec-reviewed.md        # a spec review's copy of the spec, saved at the start
 ├── run-state.json          # the runner's steps, decisions and stops
 ├── reviewer-prompt.md      # written by Session A
@@ -32,13 +32,22 @@
 - **Your model choices, copied once.** When the review starts, the runner copies `model` and `modelSettings`, where `/effort` saves a level per model, from your user settings into Session B's own settings. `--claude-model` and `--claude-effort` override them. The model Session B reports at its setup check is then used for the whole review, and `xreview run` refuses a different model or effort once Session B's first turn has run.
 - **Managed settings still apply.** The setup check stops with exit 3 if a managed settings file sets `sandbox.excludedCommands` or `sandbox.filesystem.disabled`. Exclusions set by MDM profiles or server-managed settings aren't files `xreview` can read, so they're a known limit.
 
+## Test plans in a code review
+
+- **What both reviewers get.** The runner adds `templates/code/test-plan-checks.md` after Session A's prompt in Codex's first message, and to Session B's first turn. It names the test plan, or says the review has none. `reviewer-prompt.md` holds only Session A's part; `runs/NN-<step>/prompt.md` and the transcript hold the whole message.
+- **What they're asked.** Run a few of the riskiest wrong versions of the code against the tests, or say once why none is worth trying, report any the tests miss that the plan doesn't accept, and check one expected value in the tests guarding them against a source independent of the code. A miss counts only if the unchanged tests pass and an input shows a different result. A reviewer that can't write files labels a wrong version not run, and Session B runs those when it checks Codex's review. With a plan, also: challenge an accepted gap only when the reviewed changes introduce or alter its consequences, and only with a concrete silent wrong result, harm or failure after expensive work; report open owed checks that concern the changes; report tests the reviewed commits change since their latest recorded state, such as a tree hash, treating a record Git can no longer find as a comparison it couldn't make. For any finding, the fix strengthens an existing test first; a new test must name a mistake no existing test can be strengthened to catch. Any format works; sections headed "Accepted gaps" and "Verification owed" are matched directly.
+- **Where Session A looks.** A path given with `--test-plan`, a path the spec names, what it knows from writing the work, the project's instruction files, then, for work built from a spec, a search by file name that includes git-ignored files. It never assumes a folder, and uses a plan only if it names this work's spec or, in another format, the spec or the code the commits change. A plan outside the repo works, and Session B may read it.
+- **When it asks you.** When more than one plan fits, or when the work came from a spec, the project's process calls for a test plan, and none was found. Give the path, or say to continue without one.
+- **While the review runs,** Session A leaves the test plan alone, as it does tracked files. During `/xreview:code-implement`, it notes in the plan any gap a fix closes, owed check it settles or test it changes.
+- Spec reviews don't use a test plan.
+
 ## Commands
 
 Session A runs these for you. Each command that calls a reviewer (`run`, `ask-claude`, `ask-codex`, `rank` and `finalize`) also takes `--retry-uncertain`, which sends again a call that may have run, and `--timeout <minutes>`, which sets how long each reviewer call may run, from 1 to 240 minutes, 60 by default. The review keeps the limit for its later calls, until it's given again.
 
 | Command | What it does |
 |---|---|
-| `xreview prepare <base>` | Checks git and creates the review folder |
+| `xreview prepare <base> [--test-plan <path>]` | Checks git, checks the test plan exists if one is given, and creates the review folder |
 | `xreview prepare --spec <path>` | Checks git, saves a copy of the spec and creates the review folder |
 | `xreview check <name>` | Checks the tree and the reviewer prompt |
 | `xreview run <name> [--no-decision-rounds] [--claude-model <model>] [--claude-effort <level>] [--timeout <minutes>]` | Starts the review, or picks it up where it stopped |
