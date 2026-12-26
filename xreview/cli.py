@@ -215,8 +215,14 @@ def refuse_uncommitted(spec: Path | None = None) -> None:
 # --- prepare ----------------------------------------------------------------
 
 
-def prepare(base: str | None, spec: str | None, name: str | None) -> None:
-    """Start a code review of the commits after base, or a review of spec."""
+def prepare(
+    base: str | None,
+    spec: str | None,
+    name: str | None,
+    test_plan: str | None,
+) -> None:
+    """Start a code review of the commits after base, with its test plan if
+    one is given, or a review of spec."""
     try:
         reviewer = f"{codex.DISPLAY_NAME} ({codex.version()})"
     except codex.CallFailed as exc:
@@ -227,12 +233,15 @@ def prepare(base: str | None, spec: str | None, name: str | None) -> None:
     claude_path, found_by = claude.locate()
     if not claude_path:
         raise CheckFailed(claude.SETUP)
-    path = spec_path(spec) if spec is not None else None
+    path = given_file(spec, "spec") if spec is not None else None
+    plan = (
+        given_file(test_plan, "test plan") if test_plan is not None else None
+    )
     enter_repo()
     if path:
         prepare_spec(path, name, reviewer)
     else:
-        prepare_code(base, name, reviewer)
+        prepare_code(base, name, reviewer, plan)
     if found_by == "fallback":
         print(
             "\n**Note:** `claude` isn't on your PATH, so the review's Claude "
@@ -249,7 +258,9 @@ def new_review(name: str) -> Path:
     return review
 
 
-def prepare_code(base: str, name: str | None, reviewer: str) -> None:
+def prepare_code(
+    base: str, name: str | None, reviewer: str, plan: Path | None
+) -> None:
     resolved = git("rev-parse", "--verify", "--quiet", f"{base}^{{commit}}")
     if resolved.returncode != 0:
         raise CheckFailed(f"{base!r} is not a commit.")
@@ -258,32 +269,42 @@ def prepare_code(base: str, name: str | None, reviewer: str) -> None:
         raise CheckFailed(f"{base} is not an ancestor of HEAD.")
     if int(git_out("rev-list", "--count", f"{base_sha}..HEAD")) == 0:
         raise CheckFailed(f"there are no commits after {base}.")
+    if plan:
+        outside_reviews(plan, "test plan")
     refuse_uncommitted()
 
     review = new_review(unused_name(name or default_name()))
     head_sha = head()
     base_commit = (base_sha, subject(base_sha))
     head_commit = (head_sha, subject(head_sha))
+    state = {
+        "type": "code",
+        "base": base_sha,
+        "reviewed_head": head_sha,
+        "test_plan": str(plan) if plan else None,
+    }
     transcript.create(
         review,
         reviewer,
-        {"type": "code", "base": base_sha, "reviewed_head": head_sha},
+        state,
         [
             f"Base: {base_sha} — {base_commit[1]}",
             f"Reviewed head: {head_sha} — {head_commit[1]}",
+            f"Test plan: {plan or 'none'}",
         ],
     )
-    print_summary(review, base_commit, head_commit)
+    print_summary(review, base_commit, head_commit, plan)
 
 
-def spec_path(given: str) -> Path:
-    """The spec's full path, from the folder the command ran from. A leading
-    ~ is expanded here, because the skill quotes the path for the shell."""
+def given_file(given: str, what: str) -> Path:
+    """The full path of a file given on the command line, such as the spec,
+    from the folder the command ran from. A leading ~ is expanded here,
+    because the skills quote paths for the shell."""
     path = (Path.cwd() / os.path.expanduser(given)).resolve()
     if not path.exists():
-        raise CheckFailed(f"no spec at `{path}`.")
+        raise CheckFailed(f"no {what} at `{path}`.")
     if path.is_dir():
-        raise CheckFailed(f"{path} is a folder; give the spec's file.")
+        raise CheckFailed(f"{path} is a folder; give the {what}'s file.")
     return path
 
 
@@ -302,12 +323,18 @@ def place(spec: Path) -> str:
     return "outside this repo"
 
 
-def prepare_spec(spec: Path, name: str | None, reviewer: str) -> None:
-    if spec.is_relative_to((Path.cwd() / REVIEWS).resolve()):
+def outside_reviews(path: Path, what: str) -> None:
+    """Refuse a given file inside .reviews/, such as another review's copy
+    of the spec."""
+    if path.is_relative_to((Path.cwd() / REVIEWS).resolve()):
         raise CheckFailed(
-            f"{spec} is inside .reviews/, where xreview keeps its own files. "
-            "Give the path of the spec itself."
+            f"{path} is inside .reviews/, where xreview keeps its own files. "
+            f"Give the path of the {what} itself."
         )
+
+
+def prepare_spec(spec: Path, name: str | None, reviewer: str) -> None:
+    outside_reviews(spec, "spec")
     refuse_uncommitted(spec)
 
     review = new_review(unused_name(name or spec_name(spec)))
@@ -373,7 +400,10 @@ def exclude_reviews() -> None:
 
 
 def print_summary(
-    review: Path, base: tuple[str, str], head: tuple[str, str]
+    review: Path,
+    base: tuple[str, str],
+    head: tuple[str, str],
+    plan: Path | None,
 ) -> None:
     span = f"{base[0]}..{head[0]}"
     commits = git_out("log", "--oneline", span).rstrip("\n")
@@ -382,12 +412,15 @@ def print_summary(
     print(f"## xreview review `{review.name}`\n")
     print(f"- Folder: `{review}/`")
     print(f"- Base: `{base[0][:7]}` {base[1]}")
-    print(f"- Reviewed head: `{head[0][:7]}` {head[1]}\n")
+    print(f"- Reviewed head: `{head[0][:7]}` {head[1]}")
+    print(f"- Test plan: `{plan}`\n" if plan else "- Test plan: none\n")
     print(f"### Commits ({len(commits.splitlines())})\n")
     print(f"```\n{commits}\n```\n")
     print(f"### Changed files\n\n```\n{files}\n```\n")
     print("### Untracked files: not included in this review\n")
-    paths = untracked.splitlines()
+    paths = [
+        path for path in untracked.splitlines() if Path(path).resolve() != plan
+    ]
     print("\n".join(f"- `{path}`" for path in paths) if paths else "None.")
 
 
@@ -692,10 +725,13 @@ def main(argv: list[str] | None = None) -> int:
         "--spec", help="the spec to review, instead of a base commit"
     )
     p.add_argument(
+        "--test-plan", help="the work's test plan, a file (code reviews only)"
+    )
+    p.add_argument(
         "--name",
         help="review name (default: the branch name, or the spec's file name)",
     )
-    p.set_defaults(run=lambda a: prepare(a.base, a.spec, a.name))
+    p.set_defaults(run=lambda a: prepare(a.base, a.spec, a.name, a.test_plan))
 
     p = sub.add_parser("check", help="run the tree check and the prompt check")
     p.add_argument("name")
@@ -797,6 +833,11 @@ def main(argv: list[str] | None = None) -> int:
         args.spec is None
     ):
         preparer.error("give either a base commit or --spec <path>.")
+    if args.command == "prepare" and None not in (args.spec, args.test_plan):
+        preparer.error(
+            "--test-plan goes with a base commit; a spec review doesn't take "
+            "one."
+        )
     try:
         args.run(args)
     except CheckFailed as exc:

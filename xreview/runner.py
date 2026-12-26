@@ -147,6 +147,14 @@ def join(*parts: str) -> str:
     return "\n\n".join(part.rstrip("\n") for part in parts) + "\n"
 
 
+def test_plan_line(path: str | None) -> str:
+    """The test-plan checks' line: the review's test plan, or that it has
+    none."""
+    if path:
+        return f"This work's test plan is `{path}`."
+    return "This review has no test plan."
+
+
 def runs_with(rec: dict) -> str:
     """Session B's model and effort, as status and messages name them."""
     model = rec["model"] or rec["reported"] or "Claude Code's default model"
@@ -291,12 +299,14 @@ class Runner:
 
     def shared_paths(self) -> list[Path]:
         """Paths Session B may read even where other agents' records are
-        blocked: a spec review's spec, the absolute paths the handoff names,
-        and those named in the developer's words so far. Naming a file
-        shares it."""
+        blocked: a spec review's spec, a code review's test plan, the
+        absolute paths the handoff names, and those named in the developer's
+        words so far. Naming a file shares it."""
         found: list[Path] = []
         if self.kind == "spec":
             found.append(Path(self.state["spec"]))
+        if self.state.get("test_plan"):
+            found.append(Path(self.state["test_plan"]))
         texts = []
         handoff = self.review / "claude-handoff.md"
         if handoff.exists():
@@ -309,6 +319,15 @@ class Runner:
                 if len(path.parts) > 2 and path.exists() and path not in found:
                     found.append(path)
         return found
+
+    def test_plan_checks(self) -> list[str]:
+        """The test-plan checks for a code review's first reviews; nothing
+        for a spec review, or one prepared before 0.7.0, whose prompt and
+        handoff were written without them."""
+        if self.kind != "code" or "test_plan" not in self.state:
+            return []
+        line = test_plan_line(self.state["test_plan"])
+        return [self.template("code/test-plan-checks", test_plan_line=line)]
 
     def repo_instructions(self) -> list[str]:
         """The repo's tracked instruction files at its root, each path and
@@ -978,6 +997,7 @@ class Runner:
         ready = []
         if review is None or own is None:
             self.tree_check()
+        checks = self.test_plan_checks()
         if review is None:
             prompt = (self.review / "reviewer-prompt.md").read_text(
                 encoding="utf-8"
@@ -985,7 +1005,7 @@ class Runner:
             ready.append(
                 self.codex_ready(
                     CODEX_KEY,
-                    prompt,
+                    join(prompt, *checks) if checks else prompt,
                     REVIEWER_PROMPT_SENT,
                     CODEX_REVIEW,
                     review_resend,
@@ -1001,6 +1021,7 @@ class Runner:
                         self.template("runner/session-b-header"),
                         self.template("runner/first-turn"),
                         *self.repo_instructions(),
+                        *checks,
                         self.template("runner/own-review"),
                     ),
                     "messages/02-own-review.md",

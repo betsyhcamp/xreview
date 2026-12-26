@@ -54,10 +54,13 @@ class Review:
     """A prepared review, of the commits or of spec, with a valid prompt and
     handoff, and helpers to run xreview on it against the fakes."""
 
-    def __init__(self, repo, spec: Path | None = None):
+    def __init__(
+        self, repo, spec: Path | None = None, plan: Path | None = None
+    ):
         self.repo = repo
         if spec is None:
-            self.path = repo.prepare()
+            plan_args = ("--test-plan", str(plan)) if plan else ()
+            self.path = repo.prepare(*plan_args)
             repo.write_prompt(self.path, cli.simplification_block())
         else:
             self.path = repo.prepare_spec(spec)
@@ -168,14 +171,37 @@ def resend_note() -> str:
     return (ROOT / "templates/runner/resend-note.md").read_text().rstrip("\n")
 
 
-def first_turn(review, *notes: str) -> str:
-    """A code review's first Session B message, from the saved texts."""
+def expected_testplan_checks(review, plan: Path | None = None) -> str:
+    """The test-plan checks a code review's first messages carry, from the
+    saved text, naming plan or saying the review has none."""
+    state = json.loads((review.path / "state.json").read_text())
+    line = (
+        f"This work's test plan is `{plan}`."
+        if plan
+        else "This review has no test plan."
+    )
+    text = (RELEASED / "code/test-plan-checks.md").read_text()
+    for key, value in (
+        ("base", state["base"]),
+        ("head", state["reviewed_head"]),
+        ("test_plan_line", line),
+    ):
+        text = text.replace("{" + key + "}", value)
+    return text
+
+
+def first_turn(
+    review, *notes: str, plan: Path | None = None, checks: bool = True
+) -> str:
+    """A code review's first Session B message, from the saved texts: with
+    the test-plan checks naming plan, or without them, as 0.6.0 sent it."""
     parts = [
         (RELEASED / "runner/session-b-header.md").read_text(),
         f"The review folder is `.reviews/{review.name}/`. First read "
         f"`.reviews/{review.name}/claude-handoff.md` and everything it "
         "lists. Then do this step:",
         *notes,
+        *([expected_testplan_checks(review, plan)] if checks else []),
         (RELEASED / "runner/own-review.md").read_text(),
     ]
     return "\n\n".join(part.rstrip("\n") for part in parts) + "\n"
@@ -219,7 +245,7 @@ def test_each_message_carries_what_its_step_needs(review):
     assert plan["prompt"] == step5.rstrip("\n") + "\n\nFAKE-CODEX-RESPONSE\n"
     first, second = review.calls("codex")
     prompt = (review.path / "reviewer-prompt.md").read_text()
-    assert first["stdin"] == prompt
+    assert first["stdin"] == join(prompt, expected_testplan_checks(review))
     assert second["stdin"] == cli.compose(
         ["code/step4-reviewer-response"], state, "FAKE-REBUTTAL"
     )
@@ -237,6 +263,22 @@ def test_a_review_started_on_0_3_0_runs_as_code(review):
     assert own["prompt"] == first_turn(review)
     step3 = cli.fill(cli.read_template("code/step3-claude-rebuttal"), state)
     assert rebuttal["prompt"] == step3.rstrip("\n") + "\n\nFAKE-CODEX-REVIEW\n"
+
+
+def test_a_review_prepared_before_0_7_0_gets_0_6_0s_first_messages(review):
+    """Test-plan checks added where the prompt and handoff were written
+    without them."""
+    path = review.path / "state.json"
+    state = json.loads(path.read_text())
+    del state["test_plan"]
+    path.write_text(json.dumps(state))
+    result = review.run()
+    assert result.returncode == 0, result.stderr
+    prompt = (review.path / "reviewer-prompt.md").read_text()
+    assert review.calls("codex")[0]["stdin"] == prompt
+    assert review.calls("claude")[1]["prompt"] == first_turn(
+        review, checks=False
+    )
 
 
 def test_session_b_gets_the_repos_own_instruction_files(repo):
@@ -1698,6 +1740,29 @@ def test_files_the_handoff_names_are_shared_and_their_neighbors_arent(
         assert not readable(call, hidden)
 
 
+def test_the_test_plan_is_named_whole_and_shared_and_its_neighbors_arent(
+    repo,
+):
+    """The none line for a plan, a path cut at a space, or a plan Session B
+    can't read."""
+    plan = other_scratch_folder(repo) / "test plan.md"
+    plan.write_text("# Test plan\n")
+    hidden = other_scratch_folder(repo) / "mutate.py"
+    hidden.write_text("x\n")
+    review = Review(repo, plan=plan)
+    assert review.run().returncode == 0
+    prompt = (review.path / "reviewer-prompt.md").read_text()
+    first = review.calls("codex")[0]
+    assert first["stdin"] == join(
+        prompt, expected_testplan_checks(review, plan)
+    )
+    own = review.calls("claude")[1]
+    assert own["prompt"] == first_turn(review, plan=plan)
+    for call in review.calls("claude")[1:]:  # every Session B turn
+        assert readable(call, plan)
+        assert not readable(call, hidden)
+
+
 def test_a_file_named_in_your_words_is_shared_from_then_on(stopped):
     named = other_scratch(stopped, "notes.md")
     words = f"Ask about this: look at `{named}`, please."
@@ -2546,7 +2611,7 @@ def test_a_crash_before_claudes_own_review_starts_leaves_it_uncertain(review):
     assert result.returncode == 0, result.stderr
     (own,) = own_calls(review)
     assert own["new"] and own["session"] != unsent
-    assert own["prompt"].startswith(resend_note())
+    assert own["prompt"] == join(resend_note(), first_turn(review))
     assert own["leaks"] == {"readable": [], "in_prompt": False}
     rebuttal = claude_call(review, "claude-rebuttal")
     assert rebuttal["session"] == own["session"] and not rebuttal["new"]

@@ -7,4 +7,4 @@ Write a handoff for a fresh Claude Code session that will evaluate an external r
 - Any of the developer's standing instructions that bear on the review, such as rules for commit messages, quoted word for word. The session won't see the developer's own `CLAUDE.md`.
 - The command that shows the changes: git diff {base}..{head}
 
-End with: "Read these now. Don't change any files. The reviewer's feedback will follow." Output only the handoff itself, with no preamble.
+End with: "Read these now. Don't change any files in the repo. The reviewer's feedback will follow." Output only the handoff itself, with no preamble.

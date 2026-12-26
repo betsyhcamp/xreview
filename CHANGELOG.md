@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on **Keep a Changelog** (https://keepachangelog.com/en/1.1.0/),
 and this project adheres to **Semantic Versioning** (https://semver.org/).
 
+## [0.7.0] - 2026-12-25
+
+### Added
+
+- **`--test-plan <path>`** — Gives a code review the work's test plan, on `/xreview:code-review` and `xreview prepare`. `prepare` refuses a path that isn't a file, and its summary shows the plan, or "none".
+- **Test-plan checks for both reviewers** — In a code review, both reviewers try the riskiest wrong versions of the code against the tests, and check one expected value in the tests guarding them against a source independent of the code. With a test plan, they challenge an accepted gap only when the changes introduce or alter its consequences, and only with a concrete consequence, report open owed checks that concern the changes, and report tests the reviewed commits changed since their latest recorded state. A proposed fix strengthens an existing test first, and a new test must name the mistake no existing test can catch. Any plan format works. If your project's own instructions ask reviewers to check a test plan's accepted gaps or owed checks, remove that part, so the reviewers don't get two versions.
+
+### Changed
+
+- **Session A looks for the test plan first** — Before preparing a code review, Session A looks for the work's test plan and passes what it finds, using a plan only if it names this work's spec or changed code. If more than one fits, or the work came from a spec, your project's process calls for a test plan and none turns up, it asks you before starting. While the review runs, it leaves the test plan alone; during `/xreview:code-implement`, it notes in the plan any gap a fix closes, owed check it settles or test it changes.
+- **Codex's first message has a second part** — The runner adds the test-plan checks after the prompt Session A wrote, so `reviewer-prompt.md` no longer holds the whole message; the transcript does.
+
 ## [0.6.0] - 2026-12-13
 
 ### Added
@@ -104,3 +116,4 @@ Guidelines:
 [0.4.0]: https://github.com/betsyhcamp/xreview/releases/tag/v0.4.0
 [0.5.0]: https://github.com/betsyhcamp/xreview/releases/tag/v0.5.0
 [0.6.0]: https://github.com/betsyhcamp/xreview/releases/tag/v0.6.0
+[0.7.0]: https://github.com/betsyhcamp/xreview/releases/tag/v0.7.0

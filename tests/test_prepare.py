@@ -37,6 +37,7 @@ def test_creates_state_header_and_summary(repo):
         "type": "code",
         "base": repo.base,
         "reviewed_head": repo.head,
+        "test_plan": None,
         "reviewer_session_id": None,
     }
     assert (review / "messages").is_dir()
@@ -47,11 +48,13 @@ def test_creates_state_header_and_summary(repo):
         "- Reviewer: Codex (codex-cli 0.0.0-fake)\n"
         f"- Base: {repo.base} — Base commit\n"
         f"- Reviewed head: {repo.head} — Extend a\n"
+        "- Test plan: none\n"
         "- Started: "
     ), header
     assert header.endswith("\n\n---\n\n")
     for expected in (
         "`.reviews/main/`",
+        f"- Reviewed head: `{repo.head[:7]}` Extend a\n- Test plan: none\n",
         "Add b",
         "Extend a",
         "A\tb.txt",
@@ -427,6 +430,118 @@ def test_a_spec_reviews_name_can_be_given_and_repeats_get_a_suffix(repo):
         assert result.returncode == 0, result.stderr
         names.append(re.search(r"review `([^`]+)`", result.stdout).group(1))
     assert names == ["spec-retry", "spec-retry-2", "mine"]
+
+
+# --- prepare --test-plan ----------------------------------------------------
+
+PLAN_TEXT = "# Test plan\n"
+
+
+def place_plan(repo, where: str) -> Path:
+    """Write a test plan in one of the places a code review must take one
+    from; return its full path."""
+    plan = {
+        "outside": repo.tmp / "plans" / "my plan.md",
+        "git-ignored": repo.path / ".test_plans" / "spec.md",
+    }.get(where, repo.path / "docs" / "plan.md")
+    plan.parent.mkdir(parents=True, exist_ok=True)
+    plan.write_text(PLAN_TEXT)
+    if where == "git-ignored":
+        (plan.parent / ".gitignore").write_text("*\n")
+    elif where == "tracked":
+        repo.commit("docs/plan.md", PLAN_TEXT, "Add plan")
+    return plan.resolve()
+
+
+@pytest.mark.parametrize(
+    "where", ["tracked", "untracked", "git-ignored", "outside"]
+)
+def test_a_test_plan_is_recorded_wherever_it_is(repo, where):
+    """A placement refused, or a path cut at a space, loses the plan."""
+    plan = place_plan(repo, where)
+    result = repo.xreview("prepare", repo.base, "--test-plan", str(plan))
+    assert result.returncode == 0, result.stderr
+    review = repo.path / ".reviews" / "main"
+    state = json.loads((review / "state.json").read_text())
+    assert state["test_plan"] == str(plan)
+    head = repo.git("rev-parse", "HEAD").strip()
+    subject = repo.git("log", "-1", "--format=%s").strip()
+    header = (review / "transcript.md").read_text()
+    assert f"- Reviewed head: {head} — {subject}\n- Test plan: {plan}\n" in (
+        header
+    )
+    assert (
+        f"- Reviewed head: `{head[:7]}` {subject}\n- Test plan: `{plan}`\n"
+        in result.stdout
+    )
+
+
+@pytest.mark.parametrize("where", ["subfolder", "home"])
+def test_a_test_plan_path_is_resolved_from_where_the_command_ran(repo, where):
+    """A path resolved from the repo root, or a ~ kept, names no file."""
+    home = repo.tmp / "home"
+    folder = repo.path / "sub" if where == "subfolder" else home
+    folder.mkdir()
+    plan = folder / "plan.md"
+    plan.write_text(PLAN_TEXT)
+    given = "plan.md" if where == "subfolder" else "~/plan.md"
+    cwd = folder if where == "subfolder" else repo.path
+    result = repo.xreview(
+        "prepare", repo.base, "--test-plan", given, cwd=cwd, HOME=str(home)
+    )
+    assert result.returncode == 0, result.stderr
+    state = json.loads((repo.path / ".reviews/main/state.json").read_text())
+    assert state["test_plan"] == str(plan.resolve())
+
+
+@pytest.mark.parametrize("others", [True, False], ids=["others", "alone"])
+def test_an_untracked_test_plan_isnt_listed_as_not_included(repo, others):
+    """The plan shown as both included and not, or other files dropped."""
+    plan = place_plan(repo, "untracked")
+    if others:
+        (repo.path / "notes").mkdir()
+        (repo.path / "notes" / "spec.md").write_text("draft\n")
+    result = repo.xreview("prepare", repo.base, "--test-plan", str(plan))
+    assert result.returncode == 0, result.stderr
+    untracked = result.stdout.split("not included in this review\n")[1]
+    assert untracked == ("\n- `notes/spec.md`\n" if others else "\nNone.\n")
+
+
+@pytest.mark.parametrize("case", ["missing", "folder", "under .reviews"])
+def test_a_path_that_isnt_a_test_plan_is_refused(repo, case):
+    """A folder or xreview's own file taken as the plan, or a review left."""
+    if case == "under .reviews":
+        given = repo.prepare() / "transcript.md"
+    else:
+        (repo.path / "docs").mkdir()
+        given = repo.path / ("nope.md" if case == "missing" else "docs")
+    before = sorted((repo.path / ".reviews").glob("*"))
+    result = repo.xreview("prepare", repo.base, "--test-plan", str(given))
+    assert result.returncode == 1
+    path = given.resolve()
+    message = {
+        "missing": f"no test plan at `{path}`.",
+        "folder": f"{path} is a folder; give the test plan's file.",
+        "under .reviews": f"{path} is inside .reviews/, where xreview keeps "
+        "its own files. Give the path of the test plan itself.",
+    }[case]
+    assert result.stderr == f"xreview: {message}\n"
+    assert sorted((repo.path / ".reviews").glob("*")) == before
+
+
+def test_a_test_plan_with_a_spec_is_a_usage_error(repo):
+    """A spec review that takes a test plan, which it never uses."""
+    spec = place_spec(repo, "untracked")
+    plan = place_plan(repo, "outside")
+    result = repo.xreview(
+        "prepare", "--spec", str(spec), "--test-plan", str(plan)
+    )
+    assert result.returncode == 2
+    assert (
+        "--test-plan goes with a base commit; a spec review doesn't take one."
+        in result.stderr
+    )
+    assert not (repo.path / ".reviews").exists()
 
 
 # --- check ------------------------------------------------------------------
