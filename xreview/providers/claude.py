@@ -92,6 +92,35 @@ CHOICES = ("model", "modelSettings")
 # Claude Code's documented limit for a --settings file.
 SETTINGS_LIMIT = 2 * 1024 * 1024
 
+# Credential files and folders in the home folder, which neither reviewer
+# may read. Claude Code's own credential hiding needs 2.1.341 or later and
+# never covers the Read tool, so Session B lists them itself.
+CREDENTIAL_FILES = (
+    ".netrc",
+    ".git-credentials",
+    ".docker/config.json",
+    ".npmrc",
+    ".claude.json",
+)
+CREDENTIAL_FOLDERS = (
+    ".ssh",
+    ".aws",
+    ".gnupg",
+    ".config/gcloud",
+    ".config/gh",
+    ".kube",
+    "Library/Keychains",
+)
+# Keychain and token commands Session B refuses. Rules match a command's
+# text, so another spelling, such as /usr/bin/security, gets past them.
+COMMAND_RULES = (
+    "Bash(security find-generic-password *)",
+    "Bash(security find-internet-password *)",
+    "Bash(security dump-keychain *)",
+    "Bash(security export *)",
+    "Bash(gh auth token *)",
+)
+
 CallFailed = procs.CallFailed
 CallUncertain = procs.CallUncertain
 OnStart = Callable[[int, "str | None"], None] | None
@@ -376,20 +405,37 @@ def settings(
     review: Path | None = None,
     shared: list[Path] | tuple = (),
     choices: dict | None = None,
+    codex_folder: Path | None = None,
 ) -> dict:
     """Session B's settings for one turn: the sandbox, with the repo
-    write-denied, temp folders writable, and the blocked paths read-denied
-    for shell commands and
+    write-denied, temp folders writable, and the blocked paths and
+    credential files read-denied for shell commands and
     their children, plus Read deny rules for the same paths, because
     Claude's own Read, Grep and Glob aren't covered by the sandbox. The
     output style is the default whatever the developer's settings say:
     the Explanatory and Learning styles add Insight blocks, which would
     go to Codex with Claude's replies. choices are the developer's model
-    choices copied for the review; only the keys in CHOICES are used."""
+    choices copied for the review; only the keys in CHOICES are used.
+    Codex's folder, if the review has one, is denied both ways."""
     denied = [*blocked(repo, session, review, shared), *extra]
     rules = log_rules(config_dir().resolve() / "projects", shared)
     for path in denied:
         rules.append(read_rule(path, folder=not path.is_file()))
+    # A credential's pattern follows what it is, so a file made later is
+    # covered too.
+    kept_out = [
+        *(
+            ((Path.home() / name).resolve(), False)
+            for name in CREDENTIAL_FILES
+        ),
+        *(
+            ((Path.home() / name).resolve(), True)
+            for name in CREDENTIAL_FOLDERS
+        ),
+        *([(codex_folder, True)] if codex_folder else []),
+    ]
+    for path, folder in kept_out:
+        rules.append(read_rule(path, folder))
     return {
         "sandbox": {
             "enabled": True,
@@ -405,11 +451,15 @@ def settings(
                         for path in git_folders(repo)
                         if not path.is_relative_to(repo.resolve())
                     ),
+                    *([str(codex_folder)] if codex_folder else []),
                 ],
-                "denyRead": [str(path) for path in denied],
+                "denyRead": [
+                    *(str(path) for path in denied),
+                    *(str(path) for path, _ in kept_out),
+                ],
             },
         },
-        "permissions": {"deny": rules},
+        "permissions": {"deny": [*rules, *COMMAND_RULES]},
         "outputStyle": "default",
         **{k: v for k, v in (choices or {}).items() if k in CHOICES},
     }
@@ -522,6 +572,7 @@ def turn(
     effort: str | None = None,
     choices: dict | None = None,
     minutes: int = procs.DEFAULT_MINUTES,
+    codex_folder: Path | None = None,
 ) -> str:
     """Send one message to Session B and return its final message, which
     is also saved as run_dir/response.md. first starts the session.
@@ -529,7 +580,7 @@ def turn(
     shared are paths the handoff or the developer named, which stay
     readable. model and effort are the review's, if set; choices are the
     developer's model choices copied for the review. The turn is killed
-    after minutes."""
+    after minutes. Codex's folder, if any, is denied both ways."""
     call = procs.alone(
         lambda calls: launch(
             calls,
@@ -546,6 +597,7 @@ def turn(
             effort,
             choices,
             minutes,
+            codex_folder,
         )
     )
     return finish(call, run_dir, session)
@@ -566,6 +618,7 @@ def launch(
     effort: str | None = None,
     choices: dict | None = None,
     minutes: int = procs.DEFAULT_MINUTES,
+    codex_folder: Path | None = None,
 ) -> procs.Call:
     """Start one turn in calls, as turn() describes, with its settings file
     written first. finish() reads the turn once it has ended."""
@@ -573,7 +626,8 @@ def launch(
     extra = list(extra_blocked or [])
     settings_file = run_dir / "settings.json"
     write_settings(
-        settings_file, settings(repo, session, extra, review, shared, choices)
+        settings_file,
+        settings(repo, session, extra, review, shared, choices, codex_folder),
     )
     return begin(
         calls,
@@ -658,6 +712,7 @@ def preflight(
     effort: str | None = None,
     choices: dict | None = None,
     minutes: int = procs.DEFAULT_MINUTES,
+    codex_folder: Path | None = None,
 ) -> str | None:
     """One unsaved turn with Session B's flags, to show before the review
     starts that the sandbox runs a shell command and the mode is Auto.
@@ -676,7 +731,10 @@ def preflight(
             "that can change."
         )
     settings_file = run_dir / "settings.json"
-    write_settings(settings_file, settings(repo, None, [], choices=choices))
+    write_settings(
+        settings_file,
+        settings(repo, None, [], choices=choices, codex_folder=codex_folder),
+    )
     probe = run_dir / "probe"
     prompt = (
         "Run exactly these two commands with the Bash tool, one at a time: "

@@ -3336,3 +3336,32 @@ def test_the_probe_removes_only_what_it_wrote(repo, case):
         assert left == {}
     (folder,) = folders(repo).iterdir()
     assert list(folder.glob(".xreview-check-*")) == []
+
+
+# --- Session B and Codex's folder -------------------------------------------
+
+
+@pytest.mark.parametrize("has_folder", [True, False], ids=["folder", "old"])
+def test_every_session_b_call_is_kept_out_of_codexs_folder(repo, has_folder):
+    """Catches the setup check or a turn missing the block, and the block
+    added to a review whose Codex has no folder."""
+    from xreview import runner
+
+    review = folder_review(repo)
+    if not has_folder:
+        state = json.loads((review.path / "state.json").read_text())
+        del state["codex_folder"]
+        (review.path / "state.json").write_text(json.dumps(state))
+    assert review.run().returncode == 0
+    name = runner.codex_folder_name(repo.path.resolve(), review.name)
+    folder = str(folders(repo) / name)
+    calls = review.calls("claude")
+    assert len(calls) >= 5  # the setup check, then every turn
+    for call in calls:
+        filesystem = call["settings"]["sandbox"]["filesystem"]
+        present = [
+            folder in filesystem["denyRead"],
+            folder in filesystem["denyWrite"],
+            f"Read(/{folder}/**)" in call["settings"]["permissions"]["deny"],
+        ]
+        assert present == [has_folder] * 3

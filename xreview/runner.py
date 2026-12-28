@@ -408,6 +408,21 @@ class Runner:
             texts.append(prompt.read_text(encoding="utf-8"))
         return found + [path for text in texts for path in named_paths(text)]
 
+    def codex_folder_in(self, temp: str) -> Path:
+        return (
+            Path(temp)
+            / codex.PROFILE
+            / codex_folder_name(Path.cwd(), self.name)
+        )
+
+    def kept_from_session_b(self) -> Path | None:
+        """Codex's folder, which Session B mustn't read or write, where the
+        review gives Codex one."""
+        temp = claude.user_temp()
+        if not self.state.get("codex_folder") or not temp:
+            return None
+        return self.codex_folder_in(temp[0])
+
     def codex_folder(self) -> Path:
         """This review's folder for Codex, built from the resolved user
         temp folder and not resolved again. A link at it or its parent, or
@@ -415,9 +430,8 @@ class Runner:
         temp = claude.user_temp()
         if not temp:
             raise codex.SandboxProblem(NO_TEMP)
-        parent = Path(temp[0]) / codex.PROFILE
-        folder = parent / codex_folder_name(Path.cwd(), self.name)
-        for path in (parent, folder):
+        folder = self.codex_folder_in(temp[0])
+        for path in (folder.parent, folder):
             if path.is_symlink():
                 raise codex.SandboxProblem(LINKED.replace("{path}", str(path)))
         return folder
@@ -886,6 +900,7 @@ class Runner:
                     effort=runs["effort"],
                     choices=runs["choices"],
                     minutes=self.timeout_minutes(),
+                    codex_folder=self.kept_from_session_b(),
                 )
             except (claude.CallFailed, claude.CallUncertain) as exc:
                 self.fail(rec, run_dir, exc, claude.DISPLAY_NAME)
@@ -1054,6 +1069,7 @@ class Runner:
                 runs["effort"],
                 runs["choices"],
                 self.timeout_minutes(),
+                self.kept_from_session_b(),
             )
         except (claude.CallFailed, claude.CallUncertain) as exc:
             rec["status"] = FAILED

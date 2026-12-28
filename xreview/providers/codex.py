@@ -37,23 +37,6 @@ CallUncertain = procs.CallUncertain
 # The permission profile xreview passes on every call in a review where
 # Codex gets a folder (macOS).
 PROFILE = "xreview-codex-reviewer"
-# Credential files and folders in the home folder that Codex's shell
-# mustn't read. Codex's own auth.json is added from its home folder.
-CREDENTIALS = (
-    ".ssh",
-    ".aws",
-    ".gnupg",
-    ".netrc",
-    ".git-credentials",
-    ".config/gh",
-    ".config/gcloud",
-    ".docker/config.json",
-    ".kube",
-    ".npmrc",
-    ".claude.json",
-)
-
-
 # The reasons a sandbox check fails, as A.6 words them.
 REPO_WRITTEN = (
     "A test command in Codex's sandbox could write to the repo, so a Codex "
@@ -138,9 +121,9 @@ def denied(repo: Path) -> list[Path]:
         home / "archived_sessions",
         home / "history.jsonl",
         *(Path(p) for p in claude.user_temp()),
-        *(Path.home() / name for name in CREDENTIALS),
+        *(Path.home() / name for name in claude.CREDENTIAL_FILES),
+        *(Path.home() / name for name in claude.CREDENTIAL_FOLDERS),
         home / "auth.json",
-        Path.home() / "Library" / "Keychains",
     ]
     return [path.resolve() for path in found]
 

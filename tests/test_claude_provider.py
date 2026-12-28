@@ -684,6 +684,71 @@ def test_a_linked_worktrees_git_folders_are_write_denied(repo, folders):
     ]
 
 
+CREDENTIAL_FILES = (
+    ".netrc",
+    ".git-credentials",
+    ".docker/config.json",
+    ".npmrc",
+    ".claude.json",
+)
+CREDENTIAL_FOLDERS = (
+    ".ssh",
+    ".aws",
+    ".gnupg",
+    ".config/gcloud",
+    ".config/gh",
+    ".kube",
+    "Library/Keychains",
+)
+COMMAND_RULES = [
+    "Bash(security find-generic-password *)",
+    "Bash(security find-internet-password *)",
+    "Bash(security dump-keychain *)",
+    "Bash(security export *)",
+    "Bash(gh auth token *)",
+]
+
+
+@pytest.mark.parametrize("platform", ["darwin", "linux"])
+def test_credential_files_and_commands_are_refused_on_every_platform(
+    repo, folders, monkeypatch, platform
+):
+    """Catches a credential path dropped, one blocked for the shell but not
+    the file tools, a file given a folder pattern, and a command rule
+    missing its `*`."""
+    monkeypatch.setattr(sys, "platform", platform)
+    home = (repo.tmp / "home").resolve()
+    monkeypatch.setenv("HOME", str(home))
+    (home / ".netrc").parent.mkdir(parents=True)
+    (home / ".netrc").write_text("x\n")
+    found = claude.settings(repo.path, None, [])
+    deny_read = found["sandbox"]["filesystem"]["denyRead"]
+    rules = found["permissions"]["deny"]
+    for name in CREDENTIAL_FILES:
+        assert str(home / name) in deny_read, name
+        assert f"Read(/{home / name})" in rules, name
+    for name in CREDENTIAL_FOLDERS:
+        assert str(home / name) in deny_read, name
+        assert f"Read(/{home / name}/**)" in rules, name
+    assert [r for r in rules if r.startswith("Bash(")] == COMMAND_RULES
+
+
+def test_codexs_folder_is_blocked_both_ways_only_when_given(repo, folders):
+    """Catches Codex's folder blocked for reading but not writing, or
+    blocked in a review without one."""
+    folder = (repo.tmp / "temp" / "xreview-codex-reviewer" / "r").resolve()
+    for given in (folder, None):
+        found = claude.settings(repo.path, None, [], codex_folder=given)
+        filesystem = found["sandbox"]["filesystem"]
+        rule = f"Read(/{folder}/**)"
+        present = [
+            str(folder) in filesystem["denyRead"],
+            str(folder) in filesystem["denyWrite"],
+            rule in found["permissions"]["deny"],
+        ]
+        assert present == [given is not None] * 3
+
+
 def read_rules(repo) -> list[str]:
     return last_call(repo)["settings"]["permissions"]["deny"]
 
