@@ -14,7 +14,6 @@
 ├── runs/NN-<step>/         # one per reviewer call: prompt.md, response.md, events.jsonl, stderr.txt
 ├── report.md               # the plan and each decision's latest options
 ├── decided-plan.md         # written when you finalize
-├── session-b-settings.json # written by status, for opening Session B at your desk
 └── transcript.md           # the append-only record of the whole review
 ```
 
