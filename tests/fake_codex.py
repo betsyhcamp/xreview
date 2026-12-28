@@ -22,9 +22,12 @@ part of the run folder's name (from the -o path) to a case or a response,
 and FAKE_CODEX_SLEEPS to seconds to wait before responding, so a test can
 kill the runner while Codex works.
 
-FAKE_CODEX_LOG, if set, gets one JSON line per call with the argv, stdin and
-working folder. With CODEX_HOME set, each response is also kept in
-CODEX_HOME/sessions/rollout.jsonl, as real Codex keeps its sessions there.
+FAKE_CODEX_LOG, if set, gets one JSON line per reviewer call with the argv,
+stdin, working folder and the environment variables the tests look at.
+FAKE_CODEX_SIDE_LOG gets the same for every other call, such as
+`codex --version`, so reviewer call counts hold. With CODEX_HOME set, each
+response is also kept in CODEX_HOME/sessions/rollout.jsonl, as real Codex
+keeps its sessions there.
 FAKE_CODEX_PIDS, if set, gets the pids of this process and of a child it
 starts (timeout case), so tests can check both were killed.
 Events follow the shape of real codex-cli 0.160.1 output.
@@ -55,8 +58,29 @@ def for_call(variable, default):
     return choices[max(matches, key=len)] if matches else default
 
 
+# Logged besides every CLAUDE* variable, so a test sees any of Session A's
+# that leaked, and every XREVIEW_* one, a test's own markers.
+WATCHED = ("TMPDIR", "TMPPREFIX", "UV_CACHE_DIR", "UV_NO_SYNC")
+
+
+def watched() -> dict:
+    return {
+        k: v
+        for k, v in os.environ.items()
+        if k.startswith("CLAUDE") or k in WATCHED or k.startswith("XREVIEW_")
+    }
+
+
+def log(variable: str, call: dict) -> None:
+    if os.environ.get(variable):
+        call = {**call, "cwd": os.getcwd(), "env": watched()}
+        with open(os.environ[variable], "a") as f:
+            f.write(json.dumps(call) + "\n")
+
+
 case = for_call("FAKE_CODEX_CASES", os.environ.get("FAKE_CODEX_CASE", "ok"))
 if "--version" in sys.argv:
+    log("FAKE_CODEX_SIDE_LOG", {"argv": sys.argv[1:]})
     if case == "exit":
         print("codex: broken install", file=sys.stderr)
         sys.exit(7)
@@ -64,10 +88,7 @@ if "--version" in sys.argv:
     sys.exit(0)
 
 prompt = sys.stdin.read()
-if os.environ.get("FAKE_CODEX_LOG"):
-    call = {"argv": sys.argv[1:], "stdin": prompt, "cwd": os.getcwd()}
-    with open(os.environ["FAKE_CODEX_LOG"], "a") as log:
-        log.write(json.dumps(call) + "\n")
+log("FAKE_CODEX_LOG", {"argv": sys.argv[1:], "stdin": prompt})
 
 
 def emit(event: dict) -> None:

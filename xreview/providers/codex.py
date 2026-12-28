@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -15,6 +16,7 @@ from typing import Callable
 import uuid
 
 from .. import procs
+from . import claude
 
 DISPLAY_NAME = "Codex"
 PROGRESS_SECONDS = 30
@@ -27,12 +29,21 @@ CallFailed = procs.CallFailed
 CallUncertain = procs.CallUncertain
 
 
+def environment() -> dict[str, str]:
+    """Codex's environment: xreview's, minus the launching Claude
+    session's variables, such as its messaging token."""
+    return {k: v for k, v in os.environ.items() if k not in claude.INHERITED}
+
+
 def version() -> str:
     """Return `codex --version` output, such as "codex-cli 0.160.1"."""
     if shutil.which("codex") is None:
         raise CallFailed("Codex CLI not found on PATH.")
     result = subprocess.run(
-        ["codex", "--version"], capture_output=True, text=True
+        ["codex", "--version"],
+        capture_output=True,
+        text=True,
+        env=environment(),
     )
     if result.returncode != 0:
         raise CallFailed(f"`codex --version` failed: {result.stderr.strip()}")
@@ -120,6 +131,7 @@ def launch(
             minutes=minutes,
             progress_every=PROGRESS_SECONDS,
             progress=lambda elapsed: report_progress(run_dir, elapsed),
+            env=environment(),
             on_start=on_start,
         )
     except OSError as exc:

@@ -30,7 +30,7 @@ task check      # pre-commit on all files, the tests on 3.12 and 3.10, plugin va
 
 The launcher, `bin/xreview`, is a POSIX `sh` script that runs the first Python 3.10 or later it finds. If uv is installed, it tries uv's choice first (`uv python find --system '>=3.10'`). Then it tries `python3`, then `python3.14` down to `python3.10` on your PATH, skipping any that's older than 3.10. If none qualifies, it exits with "needs Python 3.10 or later".
 
-It runs that interpreter directly with `-I`, not through `uv run`, so files in the project under review can't shadow the standard library, and Codex inherits the user's environment unchanged.
+It runs that interpreter directly with `-I`, not through `uv run`, so files in the project under review can't shadow the standard library, and Codex gets the user's environment, minus the launching Claude session's variables.
 
 ## Conventions
 

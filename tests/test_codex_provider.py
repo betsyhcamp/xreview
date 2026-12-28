@@ -8,11 +8,12 @@ from __future__ import annotations
 import json
 from pathlib import Path
 import re
+import sys
 import time
 
 import pytest
 
-from xreview.providers import codex
+from xreview.providers import claude, codex
 
 SESSION = "01a11457-66e5-73e3-8c89-991f3b54c198"
 RESPONSE = "Finding 1: nothing real.\n\nFAKE-RESPONSE-BODY\n"
@@ -95,6 +96,35 @@ def test_resume_keeps_read_only_and_the_explicit_session(repo, run_dir, call):
         "-",
     ]
     assert Path(logged["cwd"]) == repo.path
+
+
+LEAKED = (*claude.INHERITED, "CLAUDE_CODE_MESSAGING_TOKEN")
+KEPT = {"CLAUDE_CODE_USE_BEDROCK": "0", "XREVIEW_TEST_KEPT": "kept"}
+
+
+@pytest.mark.parametrize("platform", ["darwin", "linux"])
+@pytest.mark.parametrize("which", ["start", "resume", "version"])
+def test_codex_never_gets_the_launching_claude_sessions_variables(
+    repo, call, monkeypatch, platform, which
+):
+    """Catches Session A's variables, such as its messaging token, reaching
+    Codex on any platform, for a review call or `codex --version`."""
+    monkeypatch.setattr(sys, "platform", platform)
+    env = {name: "leak" for name in LEAKED} | KEPT
+    side_log = repo.tmp / "codex-side.jsonl"
+    if which == "version":
+        for key, value in {**env, "PATH": repo.env["PATH"]}.items():
+            monkeypatch.setenv(key, value)
+        monkeypatch.setenv("FAKE_CODEX_SIDE_LOG", str(side_log))
+        codex.version()
+        logged = json.loads(side_log.read_text().splitlines()[-1])
+        assert logged["argv"] == ["--version"]
+    else:
+        call(session=SESSION if which == "resume" else None, **env)
+        logged = last_call(repo)
+    got = logged["env"]
+    assert [name for name in LEAKED if name in got] == []
+    assert {k: got.get(k) for k in KEPT} == KEPT
 
 
 def test_wrong_session_is_refused_as_uncertain(call):
