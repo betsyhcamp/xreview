@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
@@ -29,10 +30,111 @@ CallFailed = procs.CallFailed
 CallUncertain = procs.CallUncertain
 
 
-def environment() -> dict[str, str]:
+# The permission profile xreview passes on every call in a review where
+# Codex gets a folder (macOS).
+PROFILE = "xreview-codex-reviewer"
+# Credential files and folders in the home folder that Codex's shell
+# mustn't read. Codex's own auth.json is added from its home folder.
+CREDENTIALS = (
+    ".ssh",
+    ".aws",
+    ".gnupg",
+    ".netrc",
+    ".git-credentials",
+    ".config/gh",
+    ".config/gcloud",
+    ".docker/config.json",
+    ".kube",
+    ".npmrc",
+    ".claude.json",
+)
+
+
+@dataclass
+class Sandbox:
+    """Codex's folder for a review, and its profile's filesystem rules:
+    access by path, in the order they're passed."""
+
+    folder: Path
+    rules: dict[str, str]
+
+
+def denied(repo: Path) -> list[Path]:
+    """What Codex's shell mustn't read, resolved: this review's records,
+    other agents' records, the rest of the user temp folder, where Session
+    B works, and credential files."""
+    home = claude.codex_home()
+    found = [
+        repo / ".reviews",
+        claude.config_dir(),
+        claude.temp_root(),
+        home / "sessions",
+        home / "archived_sessions",
+        home / "history.jsonl",
+        *(Path(p) for p in claude.user_temp()),
+        *(Path.home() / name for name in CREDENTIALS),
+        home / "auth.json",
+        Path.home() / "Library" / "Keychains",
+    ]
+    return [path.resolve() for path in found]
+
+
+def rules(folder: Path, repo: Path, named: list[Path]) -> dict[str, str]:
+    """The profile's rules: write the folder, deny denied(repo), and
+    read the repo and its Git folders where a deny covers them, and each
+    named file, unless it's denied itself. Folders aren't reopened. The
+    first rule for a path wins, since TOML refuses a repeated key."""
+    deny = denied(repo)
+    places = [repo.resolve(), *claude.git_folders(repo)]
+    read = [p for p in places if any(p.is_relative_to(d) for d in deny)]
+    read += [
+        path.resolve()
+        for path in named
+        if path.is_file() and path.resolve() not in deny
+    ]
+    found = {str(folder): "write"}
+    for path in deny:
+        found.setdefault(str(path), "deny")
+    for path in read:
+        found.setdefault(str(path), "read")
+    return found
+
+
+def settings(sandbox: Sandbox) -> list[str]:
+    """The three settings every call in a folder review passes, as -c
+    pairs: the profile's name, the profile, and approvals off."""
+    entries = ", ".join(
+        f"{json.dumps(path, ensure_ascii=False)}={json.dumps(access)}"
+        for path, access in sandbox.rules.items()
+    )
+    profile = (
+        f'{{extends=":read-only", filesystem={{{entries}}}, '
+        "network={enabled=false}}"
+    )
+    return [
+        "-c",
+        f'default_permissions="{PROFILE}"',
+        "-c",
+        f"permissions.{PROFILE}={profile}",
+        "-c",
+        'approval_policy="never"',
+    ]
+
+
+def environment(folder: Path | None = None) -> dict[str, str]:
     """Codex's environment: xreview's, minus the launching Claude
-    session's variables, such as its messaging token."""
-    return {k: v for k, v in os.environ.items() if k not in claude.INHERITED}
+    session's variables, such as its messaging token. With a folder, temp
+    files and uv's cache go there, and uv doesn't sync, which would write
+    a virtual environment in the repo."""
+    env = {k: v for k, v in os.environ.items() if k not in claude.INHERITED}
+    if folder:
+        env.update(
+            TMPDIR=str(folder),
+            TMPPREFIX=f"{folder}/zsh",
+            UV_CACHE_DIR=f"{folder}/uv-cache",
+            UV_NO_SYNC="1",
+        )
+    return env
 
 
 def version() -> str:
@@ -56,14 +158,15 @@ def start(
     run_dir: Path,
     on_start: OnStart = None,
     minutes: int = procs.DEFAULT_MINUTES,
+    sandbox: Sandbox | None = None,
 ) -> tuple[str, str]:
-    """Send prompt to a new read-only session; return (session_id, reply).
+    """Send prompt to a new session; return (session_id, reply).
 
     on_start gets Codex's process ID and start time as soon as it starts.
     """
     call = procs.alone(
         lambda calls: launch(
-            calls, prompt, repo, run_dir, None, on_start, minutes
+            calls, prompt, repo, run_dir, None, on_start, minutes, sandbox
         )
     )
     return finish(call, run_dir)
@@ -76,29 +179,50 @@ def resume(
     run_dir: Path,
     on_start: OnStart = None,
     minutes: int = procs.DEFAULT_MINUTES,
+    sandbox: Sandbox | None = None,
 ) -> str:
     """Send prompt to an existing session; return the reply.
 
     Codex works in the folder it's resumed from, so repo must be the repo
-    root, as it was for start.
+    root, as it was for start. A session started with a profile resumes
+    only with the same profile passed again.
     """
     call = procs.alone(
         lambda calls: launch(
-            calls, prompt, repo, run_dir, session_id, on_start, minutes
+            calls,
+            prompt,
+            repo,
+            run_dir,
+            session_id,
+            on_start,
+            minutes,
+            sandbox,
         )
     )
     return finish(call, run_dir, session_id)[1]
 
 
-def command(run_dir: Path, session_id: str | None = None) -> list[str]:
-    # exec resume has no --sandbox option, so read-only is set through -c.
-    if session_id:
-        args = ["exec", "resume", session_id, "-c", 'sandbox_mode="read-only"']
+def command(
+    run_dir: Path,
+    session_id: str | None = None,
+    sandbox: Sandbox | None = None,
+) -> list[str]:
+    """The argv for one call: under the sandbox's profile, or read-only
+    without one."""
+    args = ["exec", "resume", session_id] if session_id else ["exec"]
+    if sandbox:
+        args += settings(sandbox)
+    elif session_id:
+        # exec resume has no --sandbox option, so read-only is set with -c.
+        args += [
+            "-c",
+            'sandbox_mode="read-only"',
+            "-c",
+            'approval_policy="never"',
+        ]
     else:
-        args = ["exec", "-s", "read-only"]
+        args += ["-s", "read-only", "-c", 'approval_policy="never"']
     args += [
-        "-c",
-        'approval_policy="never"',
         "--json",
         "-o",
         str(run_dir / "response.md"),
@@ -115,23 +239,24 @@ def launch(
     session_id: str | None = None,
     on_start: OnStart = None,
     minutes: int = procs.DEFAULT_MINUTES,
+    sandbox: Sandbox | None = None,
 ) -> procs.Call:
-    """Start a Codex call in calls: a new read-only session, or session_id
-    resumed, killed after minutes. Codex runs in its own process group,
-    prompt on stdin, output to files. finish() reads the call once it has
-    ended."""
+    """Start a Codex call in calls: a new session, or session_id resumed,
+    under the sandbox's profile or read-only, killed after minutes. Codex
+    runs in its own process group, prompt on stdin, output to files.
+    finish() reads the call once it has ended."""
     if shutil.which("codex") is None:
         raise CallFailed("Codex CLI not found on PATH.")
     try:
         return calls.start(
-            command(run_dir, session_id),
+            command(run_dir, session_id, sandbox),
             prompt,
             repo,
             run_dir,
             minutes=minutes,
             progress_every=PROGRESS_SECONDS,
             progress=lambda elapsed: report_progress(run_dir, elapsed),
-            env=environment(),
+            env=environment(sandbox.folder if sandbox else None),
             on_start=on_start,
         )
     except OSError as exc:

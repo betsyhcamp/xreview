@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import re
 import sys
@@ -38,6 +39,7 @@ def call(repo, run_dir, monkeypatch):
         session: str | None = None,
         prompt: str = "Review this.\n",
         minutes: int | None = None,
+        sandbox: codex.Sandbox | None = None,
         **env: str,
     ):
         env = {
@@ -49,6 +51,8 @@ def call(repo, run_dir, monkeypatch):
         for key, value in env.items():
             monkeypatch.setenv(key, value)
         limit = {} if minutes is None else {"minutes": minutes}
+        if sandbox:
+            limit["sandbox"] = sandbox
         if session:
             return codex.resume(session, prompt, repo.path, run_dir, **limit)
         return codex.start(prompt, repo.path, run_dir, **limit)
@@ -125,6 +129,162 @@ def test_codex_never_gets_the_launching_claude_sessions_variables(
     got = logged["env"]
     assert [name for name in LEAKED if name in got] == []
     assert {k: got.get(k) for k in KEPT} == KEPT
+
+
+# --- Codex's folder (macOS) -------------------------------------------------
+
+DEFAULT = 'default_permissions="xreview-codex-reviewer"'
+APPROVAL = 'approval_policy="never"'
+CREDENTIALS = (
+    ".ssh",
+    ".aws",
+    ".gnupg",
+    ".netrc",
+    ".git-credentials",
+    ".config/gh",
+    ".config/gcloud",
+    ".docker/config.json",
+    ".kube",
+    ".npmrc",
+    ".claude.json",
+)
+
+
+@pytest.mark.parametrize("session", [None, SESSION], ids=["start", "resume"])
+def test_a_folder_review_sends_the_profile_and_its_environment(
+    repo, run_dir, call, session
+):
+    """Catches `-s read-only` kept on start, the profile left off the
+    resume, and the folder's environment not set."""
+    folder = repo.tmp / "folder"
+    rules = {str(folder): "write", "/x/.reviews": "deny", "/x/a b.md": "read"}
+    call(session=session, sandbox=codex.Sandbox(folder, rules))
+    logged = last_call(repo)
+    profile = (
+        'permissions.xreview-codex-reviewer={extends=":read-only", '
+        f'filesystem={{"{folder}"="write", "/x/.reviews"="deny", '
+        '"/x/a b.md"="read"}, network={enabled=false}}'
+    )
+    resume = ["resume", SESSION] if session else []
+    assert logged["argv"] == [
+        "exec",
+        *resume,
+        "-c",
+        DEFAULT,
+        "-c",
+        profile,
+        "-c",
+        APPROVAL,
+        "--json",
+        "-o",
+        str(run_dir / "response.md"),
+        "-",
+    ]
+    env = logged["env"]
+    assert {
+        k: env.get(k) for k in ("TMPDIR", "TMPPREFIX", "UV_CACHE_DIR")
+    } == {
+        "TMPDIR": str(folder),
+        "TMPPREFIX": f"{folder}/zsh",
+        "UV_CACHE_DIR": f"{folder}/uv-cache",
+    }
+    assert env["UV_NO_SYNC"] == "1"
+    assert Path(logged["cwd"]) == repo.path
+
+
+@pytest.fixture
+def places(repo, monkeypatch):
+    """The test's home, Claude Code folders and user temp folder, which
+    holds the repo, as Codex's rules find them."""
+    tmp = repo.tmp.resolve()
+    found = {
+        "HOME": tmp / "home",
+        "CLAUDE_CONFIG_DIR": tmp / "claude-config",
+        "CLAUDE_CODE_TMPDIR": tmp / "claude-tmp",
+        "XREVIEW_TEST_USER_TEMP": tmp,
+    }
+    for key, value in found.items():
+        monkeypatch.setenv(key, str(value))
+    monkeypatch.delenv("CODEX_HOME", raising=False)
+    return found
+
+
+def denied_by_a1(repo, places) -> list[Path]:
+    """A.1's deny list, from the test's folders."""
+    home = places["HOME"]
+    codex_home = home / ".codex"
+    return [
+        repo.path.resolve() / ".reviews",
+        places["CLAUDE_CONFIG_DIR"],
+        places["CLAUDE_CODE_TMPDIR"] / f"claude-{os.getuid()}",
+        codex_home / "sessions",
+        codex_home / "archived_sessions",
+        codex_home / "history.jsonl",
+        places["XREVIEW_TEST_USER_TEMP"],
+        *(home / name for name in CREDENTIALS),
+        codex_home / "auth.json",
+        home / "Library" / "Keychains",
+    ]
+
+
+def test_the_profile_denies_records_and_credentials_and_reopens_the_rest(
+    repo, places
+):
+    """Catches the write rule on the parent, a deny rule dropped, the repo
+    or a named file not reopened, and a named folder or denied file
+    reopened."""
+    scratch = (
+        places["CLAUDE_CODE_TMPDIR"] / f"claude-{os.getuid()}" / "-p" / "s"
+    )
+    scratch.mkdir(parents=True)
+    named = scratch / "notes.md"
+    named.write_text("x\n")
+    netrc = places["HOME"] / ".netrc"
+    netrc.parent.mkdir(parents=True, exist_ok=True)
+    netrc.write_text("x\n")
+    folder = places["XREVIEW_TEST_USER_TEMP"] / "xreview-codex-reviewer" / "r"
+    rules = codex.rules(
+        folder, repo.path, [named, scratch, netrc, scratch / "nope.md", named]
+    )
+    expected = {str(folder): "write"}
+    expected |= {str(path): "deny" for path in denied_by_a1(repo, places)}
+    expected |= {
+        str(repo.path.resolve()): "read",
+        str(repo.path.resolve() / ".git"): "read",
+        str(named): "read",
+    }
+    assert rules == expected
+
+
+def test_git_folders_outside_a_linked_worktree_are_reopened(repo, places):
+    worktree = places["XREVIEW_TEST_USER_TEMP"] / "worktree"
+    repo.git("worktree", "add", "-q", str(worktree), "-b", "side")
+    folder = places["XREVIEW_TEST_USER_TEMP"] / "xreview-codex-reviewer" / "w"
+    rules = codex.rules(folder, worktree, [])
+    git = repo.path.resolve() / ".git"
+    assert {path for path, access in rules.items() if access == "read"} == {
+        str(worktree),
+        str(git / "worktrees" / "worktree"),
+        str(git),
+    }
+
+
+def test_odd_paths_in_the_profile_still_parse_as_toml():
+    """Catches a quote left unescaped, or an emoji written as a surrogate
+    pair escape, which TOML rejects."""
+    tomllib = pytest.importorskip("tomllib")
+    folder = Path('/t/a "q" b')
+    rules = {str(folder): "write", "/t/\U0001f600 x": "deny", "/t/é": "read"}
+    settings = codex.settings(codex.Sandbox(folder, rules))
+    assert settings[0::2] == ["-c", "-c", "-c"]
+    assert [settings[1], settings[5]] == [DEFAULT, APPROVAL]
+    key, _, table = settings[3].partition("=")
+    assert key == "permissions.xreview-codex-reviewer"
+    assert tomllib.loads(f"x = {table}")["x"] == {
+        "extends": ":read-only",
+        "filesystem": rules,
+        "network": {"enabled": False},
+    }
 
 
 def test_wrong_session_is_refused_as_uncertain(call):

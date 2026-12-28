@@ -161,6 +161,13 @@ def exists(path: Path) -> bool:
         return False
 
 
+def temp_root() -> Path:
+    """Claude Code's temp root, which holds every session's scratch
+    folders, resolved."""
+    root = Path(os.environ.get("CLAUDE_CODE_TMPDIR") or "/tmp").resolve()
+    return root / f"claude-{os.getuid()}"
+
+
 def places(repo: Path, session: str | None) -> tuple[Path, Path]:
     """This project's folder of conversation logs, and its folder of
     scratch folders, as Claude Code names them for a session started in
@@ -173,8 +180,7 @@ def places(repo: Path, session: str | None) -> tuple[Path, Path]:
         moved = list(projects.glob(f"*/{session}.jsonl"))
         if moved:
             logs = moved[0].parent
-    root = Path(os.environ.get("CLAUDE_CODE_TMPDIR") or "/tmp").resolve()
-    tmp_root = root / f"claude-{os.getuid()}"
+    tmp_root = temp_root()
     scratch = project_folder(tmp_root, name)
     if session and not exists(scratch / session):
         moved = [p for p in tmp_root.glob(f"*/{session}") if p.is_dir()]
@@ -314,6 +320,10 @@ def user_temp() -> list[str]:
     """macOS's per-user temp folder. `mktemp -d` makes its folders there
     even when TMPDIR names another, so the sandbox must let Session B
     write there for ordinary scripts and tests to work. Linux has none."""
+    # The tests' stand-in: a folder, or none as on Linux.
+    test = os.environ.get("XREVIEW_TEST_USER_TEMP")
+    if test is not None:
+        return [str(Path(test).resolve())] if test else []
     if sys.platform != "darwin":
         return []
     try:

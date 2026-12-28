@@ -90,6 +90,9 @@ def shared(tmp_path_factory: pytest.TempPathFactory) -> Shared:
         "HOME": str(root),
         "CLAUDE_CONFIG_DIR": str(root / "claude-config"),
         "CLAUDE_CODE_TMPDIR": str(root / "claude-tmp"),
+        # Codex read-only, as on Linux: a test that wants Codex's folder sets
+        # its own user temp folder.
+        "XREVIEW_TEST_USER_TEMP": "",
         "GIT_CONFIG_GLOBAL": os.devnull,
         "GIT_CONFIG_NOSYSTEM": "1",
         "GIT_AUTHOR_NAME": "Test",
@@ -177,8 +180,9 @@ class Repo:
 
 @pytest.fixture(autouse=True)
 def no_real_binaries(monkeypatch):
-    """Keep in-process tests from finding the real claude, too."""
-    for name in (*FAKE_SETTINGS, *REAL_BINARIES):
+    """Keep in-process tests from finding the real claude, too, or from a
+    user temp folder set outside the tests."""
+    for name in (*FAKE_SETTINGS, *REAL_BINARIES, "XREVIEW_TEST_USER_TEMP"):
         monkeypatch.delenv(name, raising=False)
 
 

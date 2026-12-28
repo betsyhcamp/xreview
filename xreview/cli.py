@@ -250,6 +250,16 @@ def prepare(
         )
 
 
+def gets_codex_folder() -> bool:
+    """Whether a new review gives Codex its own folder: on macOS, by
+    platform alone, so a temp-folder lookup that fails now can't make the
+    review read-only without the user's say."""
+    test = os.environ.get("XREVIEW_TEST_USER_TEMP")
+    if test is not None:
+        return bool(test)
+    return sys.platform == "darwin"
+
+
 def new_review(name: str) -> Path:
     exclude_reviews()
     review = REVIEWS / name
@@ -283,6 +293,8 @@ def prepare_code(
         "reviewed_head": head_sha,
         "test_plan": str(plan) if plan else None,
     }
+    if gets_codex_folder():
+        state["codex_folder"] = True
     transcript.create(
         review,
         reviewer,
@@ -347,6 +359,8 @@ def prepare_spec(spec: Path, name: str | None, reviewer: str) -> None:
         "branch": on,
         "reviewed_head": head_sha,
     }
+    if gets_codex_folder():
+        state["codex_folder"] = True
     transcript.create(
         review,
         reviewer,

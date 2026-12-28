@@ -14,10 +14,12 @@ uncertain. A step that may have run is resent only with --retry-uncertain.
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import shutil
 import sys
 import time
 import uuid
@@ -94,6 +96,17 @@ DECIDED_PLAN = "Decided Plan"
 # The repo's own instruction files that go to Session B, which loads no
 # CLAUDE.md itself, when they're tracked at the repo root.
 INSTRUCTION_FILES = ("CLAUDE.md", ".claude/CLAUDE.md", "AGENTS.md")
+# Codex's folders (macOS) live in the user temp folder, one per review,
+# under a parent named like the profile.
+FOLDER_NAME_LIMIT = 48
+LINKED = (
+    "A link at {path} could redirect Codex's folder, so xreview didn't use it."
+)
+NO_TEMP = (
+    "xreview couldn't find your temp folder: getconf DARWIN_USER_TEMP_DIR "
+    "failed."
+)
+NOT_MADE = "xreview couldn't make Codex's folder, {folder}: {error}"
 
 
 def crash(point: str) -> None:
@@ -172,6 +185,16 @@ def named_paths(text: str) -> list[Path]:
         if len(path.parts) > 2 and path not in paths:
             paths.append(path)
     return paths
+
+
+def codex_folder_name(repo: Path, review: str) -> str:
+    """The name of a review's folder for Codex: the repo's folder name and
+    the review's, safe in a shell and capped, then a code from the repo's
+    full path and the review's full name, so names alike at the start
+    don't collide."""
+    plain = re.sub(r"[^A-Za-z0-9._-]", "-", f"{repo.name}-{review}")
+    code = hashlib.sha256(f"{repo}\n{review}".encode()).hexdigest()[:8]
+    return f"{plain[:FOLDER_NAME_LIMIT]}-{code}"
 
 
 def test_plan_line(path: str | None) -> str:
@@ -324,27 +347,95 @@ class Runner:
             text = text.replace("{" + key + "}", value)
         return text.rstrip("\n")
 
-    def shared_paths(self) -> list[Path]:
-        """Paths Session B may read even where other agents' records are
-        blocked: a spec review's spec, a code review's test plan, the
-        absolute paths the handoff names, and those named in the developer's
-        words so far. Naming a file shares it."""
-        found: list[Path] = []
+    def sources(self) -> tuple[list[Path], list[str]]:
+        """The files a review names outright, a spec review's spec or a
+        code review's test plan, and the texts that may name more: the
+        handoff and the developer's words so far."""
+        given: list[Path] = []
         if self.kind == "spec":
-            found.append(Path(self.state["spec"]))
+            given.append(Path(self.state["spec"]))
         if self.state.get("test_plan"):
-            found.append(Path(self.state["test_plan"]))
+            given.append(Path(self.state["test_plan"]))
         texts = []
         handoff = self.review / "claude-handoff.md"
         if handoff.exists():
             texts.append(handoff.read_text(encoding="utf-8"))
         for words in sorted((self.review / "messages").glob("*-words.md")):
             texts.append(words.read_text(encoding="utf-8"))
+        return given, texts
+
+    def shared_paths(self) -> list[Path]:
+        """Paths Session B may read even where other agents' records are
+        blocked: the review's sources, files or folders. Naming a file
+        shares it."""
+        found, texts = self.sources()
         for text in texts:
             for path in named_paths(text):
                 if path.exists() and path not in found:
                     found.append(path)
         return found
+
+    def codex_named(self) -> list[Path]:
+        """The paths named in the review's sources and in Codex's prompt,
+        which Codex may read where they're files."""
+        found, texts = self.sources()
+        prompt = self.review / "reviewer-prompt.md"
+        if prompt.exists():
+            texts.append(prompt.read_text(encoding="utf-8"))
+        return found + [path for text in texts for path in named_paths(text)]
+
+    def codex_folder(self) -> Path:
+        """This review's folder for Codex, built from the resolved user
+        temp folder and not resolved again. A link at it or its parent, or
+        no temp folder, raises CallFailed."""
+        temp = claude.user_temp()
+        if not temp:
+            raise codex.CallFailed(NO_TEMP)
+        parent = Path(temp[0]) / codex.PROFILE
+        folder = parent / codex_folder_name(Path.cwd(), self.name)
+        for path in (parent, folder):
+            if path.is_symlink():
+                raise codex.CallFailed(LINKED.replace("{path}", str(path)))
+        return folder
+
+    def codex_sandbox(self) -> codex.Sandbox | None:
+        """Codex's folder, made if missing, and its profile's rules for
+        one call; None for a review whose Codex is read-only."""
+        if not self.state.get("codex_folder"):
+            return None
+        folder = self.codex_folder()
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            raise codex.CallFailed(
+                NOT_MADE.replace("{folder}", str(folder)).replace(
+                    "{error}", str(exc)
+                )
+            ) from exc
+        named = self.codex_named()
+        return codex.Sandbox(folder, codex.rules(folder, Path.cwd(), named))
+
+    def remove_codex_folder(self) -> None:
+        """Remove Codex's folder once the plan is decided, best-effort: a
+        link is left alone, and whatever stays is reported. A later Codex
+        call makes it again."""
+        if not self.state.get("codex_folder"):
+            return
+        try:
+            folder = self.codex_folder()
+        except codex.CallFailed as exc:
+            print(
+                f"xreview: Codex's folder wasn't removed: {exc}",
+                file=sys.stderr,
+            )
+            return
+        shutil.rmtree(folder, ignore_errors=True)
+        if folder.exists():
+            print(
+                "xreview: Some of Codex's folder couldn't be removed: "
+                f"{folder}",
+                file=sys.stderr,
+            )
 
     def test_plan_checks(self) -> list[str]:
         """The test-plan checks for a code review's first reviews; nothing
@@ -565,6 +656,7 @@ class Runner:
         self, key: str, message: str, sent: str, received: str, resend: bool
     ) -> Ready:
         """The step, saved as launched and ready to send."""
+        sandbox = self.codex_sandbox()
         expected = self.state["reviewer_session_id"]
         if resend:
             message = self.resent(message)
@@ -599,6 +691,7 @@ class Runner:
                     expected,
                     self.recorder(rec),
                     self.timeout_minutes(),
+                    sandbox,
                 )
             except codex.CallFailed as exc:
                 self.fail(rec, run_dir, exc, codex.DISPLAY_NAME)
@@ -1717,6 +1810,7 @@ class Runner:
         )
         self.st["held"] = None
         self.save()
+        self.remove_codex_folder()
         if self.kind == "spec":
             count = edits(plan)
             print(
