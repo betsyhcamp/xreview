@@ -3082,6 +3082,8 @@ def test_a_review_prepared_before_0_8_0_keeps_codex_read_only(repo):
     assert start["argv"][:3] == ["exec", "-s", "read-only"]
     assert resume["argv"][3:5] == ["-c", 'sandbox_mode="read-only"']
     assert not folders(repo).exists()
+    prompt = (review.path / "reviewer-prompt.md").read_text()
+    assert start["stdin"] == join(prompt, expected_testplan_checks(review))
 
 
 # --- Codex's sandbox checks -------------------------------------------------
@@ -3365,3 +3367,73 @@ def test_every_session_b_call_is_kept_out_of_codexs_folder(repo, has_folder):
             f"Read(/{folder}/**)" in call["settings"]["permissions"]["deny"],
         ]
         assert present == [has_folder] * 3
+
+
+# --- what Codex is told about its folder ------------------------------------
+
+
+def runner_text(name: str, **fields: str) -> str:
+    """A runner block from its saved copy, with fields filled."""
+    text = (RELEASED / f"runner/{name}.md").read_text()
+    for key, value in fields.items():
+        text = text.replace("{" + key + "}", value)
+    return text
+
+
+@pytest.mark.parametrize("kind", ["code", "spec"])
+def test_codexs_first_message_starts_with_its_folders_rules(repo, kind):
+    """Catches the block after the prompt, the resend note after the
+    block, and the block on later messages."""
+    spec = write_spec(repo.tmp / "specs") if kind == "spec" else None
+    review = folder_review(repo, spec)
+    unfinished = {
+        "FAKE_CODEX_CASES": json.dumps({"codex-review": "incomplete"})
+    }
+    assert review.run(**unfinished).returncode == 4
+    assert review.run("--retry-uncertain").returncode == 0
+    (folder,) = folders(repo).iterdir()
+    block = runner_text("codex-folder", folder=str(folder))
+    prompt = (review.path / "reviewer-prompt.md").read_text()
+    checks = [expected_testplan_checks(review)] if kind == "code" else []
+    first, resent, *later = review.calls("codex")
+    assert first["stdin"] == join(block, prompt, *checks)
+    assert resent["stdin"] == join(resend_note(), block, prompt, *checks)
+    assert later
+    assert not any("Rules for every step:" in c["stdin"] for c in later)
+
+
+def test_codex_is_told_its_read_only_when_the_fallback_comes_first(repo):
+    review = folder_review(repo)
+    assert review.run(FAKE_CODEX_SANDBOX="connected").returncode == 3
+    assert review.run(FAKE_CODEX_SANDBOX="connected").returncode == 0
+    first, *later = review.calls("codex")
+    prompt = (review.path / "reviewer-prompt.md").read_text()
+    block = runner_text("codex-read-only")
+    assert first["stdin"] == join(
+        block, prompt, expected_testplan_checks(review)
+    )
+    assert first["argv"][:3] == ["exec", "-s", "read-only"]
+    assert not any(block.strip() in c["stdin"] for c in later)
+
+
+def test_codex_hears_of_a_later_switch_until_a_reply_is_accepted(repo):
+    """Catches the switch note dropped from a resend after a failed send,
+    or sent again after a read-only reply was accepted."""
+    review = folder_review(repo)
+    assert review.run().returncode == 0
+    words = "Is the retry safe?"
+    failing = {"FAKE_CODEX_SANDBOX": "connected"}
+    assert ask(review, "ask-codex", 1, words, **failing).returncode == 3
+    exits = {"FAKE_CODEX_CASES": json.dumps({"question-1": "exit"})}
+    result = ask(review, "ask-codex", 1, words, **failing, **exits)
+    assert result.returncode == 3, result.stderr
+    assert ask(review, "ask-codex", 1, words).returncode == 0
+    assert ask(review, "ask-codex", 2, "And now?").returncode == 0
+    state = json.loads((review.path / "state.json").read_text())
+    message = cli.compose(["shared/reviewer-question"], state, words)
+    note = runner_text("codex-read-only-switch")
+    switched, retried, later = review.calls("codex")[-3:]
+    assert switched["stdin"] == join(note, message)
+    assert retried["stdin"] == join(resend_note(), note, message)
+    assert note.strip() not in later["stdin"]
+    assert later["argv"][3:5] == ["-c", 'sandbox_mode="read-only"']

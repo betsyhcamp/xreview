@@ -68,8 +68,8 @@ defense brief.
 
 The spec under review is `{spec}`; give that full path in the prompt.
 The existing code it builds on is this repository, {branch}.
-Also state in the prompt: the reviewer has read-only access and should
-not modify any files; the reviewer should not read anything under
+Also state in the prompt: {codex_access}the reviewer should not read
+anything under
 `.reviews/`, which holds this review's own working files; and, apart
 from the repo under review and any file this prompt names, it should not
 read other AI sessions' records, meaning conversation logs, memory or

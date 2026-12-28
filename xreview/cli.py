@@ -60,8 +60,20 @@ WORDS = {
 }
 TRACKED_CHANGED = "Tracked files changed during the call:"
 SPEC_CHANGED = "The spec has changed since the review started"
+# What the reviewer-prompt guides tell Codex of its access: read-only
+# unless the review gives it a folder, whose own rules the runner sends.
+READ_ONLY_ACCESS = (
+    "the reviewer has read-only access and should not modify any files; "
+)
 # Every placeholder a template can hold that only a review can fill.
-PLACEHOLDERS = {"base", "head", "spec", "branch", *WORDS["code"]}
+PLACEHOLDERS = {
+    "base",
+    "head",
+    "spec",
+    "branch",
+    "codex_access",
+    *WORDS["code"],
+}
 
 
 class CheckFailed(Exception):
@@ -113,6 +125,9 @@ def review_type(state: dict) -> str:
 def fill(text: str, state: dict) -> str:
     kind = review_type(state)
     found = dict(WORDS[kind])
+    found["codex_access"] = (
+        "" if state.get("codex_folder") else READ_ONLY_ACCESS
+    )
     if kind == "code":
         found.update(base=state["base"], head=state["reviewed_head"])
     else:

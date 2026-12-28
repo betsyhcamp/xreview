@@ -476,6 +476,8 @@ class Runner:
         op = self.st["op"]
         if op and op.pop("codex_read_only_offer", None):
             self.st["codex_read_only"] = reason
+            if self.state["reviewer_session_id"]:
+                self.st["codex_switch_note_pending"] = True
             self.switched = reason
             self.save()
             print(SWITCHED.replace("{reason}", reason), file=sys.stderr)
@@ -733,6 +735,9 @@ class Runner:
         """The step, saved as launched and ready to send."""
         sandbox = self.codex_sandbox()
         expected = self.state["reviewer_session_id"]
+        lead, switch_note = self.codex_lead(sandbox, expected is None)
+        if lead:
+            message = join(lead, message)
         if resend:
             message = self.resent(message)
         number = transcript.attempt(self.review, sent)
@@ -746,6 +751,7 @@ class Runner:
             provider="codex",
             label=received,
             out=str((run_dir / "response.md").relative_to(self.review)),
+            switch_note=switch_note,
         )
         transcript.append(
             self.review,
@@ -782,9 +788,28 @@ class Runner:
 
         return Ready(rec, launch, finish)
 
+    def codex_lead(
+        self, sandbox: codex.Sandbox | None, first: bool
+    ) -> tuple[str | None, bool]:
+        """The block that starts a Codex message, and whether it's the
+        switch note: the folder's rules in a folder review's first message;
+        after a switch to read-only, that Codex is read-only, in its first
+        message, or that it has switched, in each message until a reply to
+        one is accepted."""
+        if sandbox and first:
+            folder = str(sandbox.folder)
+            return self.template("runner/codex-folder", folder=folder), False
+        if self.st.get("codex_switch_note_pending"):
+            return self.template("runner/codex-read-only-switch"), True
+        if self.st.get("codex_read_only") and first:
+            return self.template("runner/codex-read-only"), False
+        return None, False
+
     def codex_accept(self, rec: dict, session: str, reply: str) -> str:
         run_dir = self.path(rec["run"])
         self.check_tree(rec, run_dir, codex.DISPLAY_NAME)
+        if rec.get("switch_note"):
+            self.st.pop("codex_switch_note_pending", None)
         if self.state["reviewer_session_id"] is None:
             self.state["reviewer_session_id"] = session
             transcript.write_state(self.review, self.state)
