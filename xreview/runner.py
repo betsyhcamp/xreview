@@ -107,6 +107,26 @@ NO_TEMP = (
     "failed."
 )
 NOT_MADE = "xreview couldn't make Codex's folder, {folder}: {error}"
+# When Codex's sandbox check fails: the stop that offers read-only, the
+# switch when a retry fails again, and its repeat after the command's last
+# line, so progress lines don't bury it.
+CHECK_STOP = (
+    "Codex wasn't called: its sandbox check failed. {reason}\n"
+    "Fix that and retry to give Codex its folder, or retry as is to finish "
+    "this review with Codex read-only. Read-only also drops the limits on "
+    "what Codex can read: it could then read this review's records, other "
+    "AI sessions' records and credential files, and only its prompt asks it "
+    "not to."
+)
+SWITCHED = (
+    "xreview: Codex's sandbox check failed again, so Codex is read-only for "
+    "the rest of this review, without the limits on what it can read. "
+    "{reason}"
+)
+SWITCHED_NOTICE = (
+    "Codex ran read-only for the rest of this review, without the limits on "
+    "what it can read, because its sandbox check failed: {reason}"
+)
 
 
 def crash(point: str) -> None:
@@ -312,6 +332,10 @@ class Runner:
         self.timeout = timeout  # --timeout, in minutes
         # Finishing a dropped operation: no new reviewer calls.
         self.offline = False
+        # Codex's sandbox checks run once per command; a switch to
+        # read-only during it is repeated at its end.
+        self.sandbox_checked = False
+        self.switched: str | None = None
         self.state = transcript.read_state(self.review)
         self.kind = cli.review_type(self.state)
         self.steps = STEP_TEMPLATES[self.kind]
@@ -387,33 +411,70 @@ class Runner:
     def codex_folder(self) -> Path:
         """This review's folder for Codex, built from the resolved user
         temp folder and not resolved again. A link at it or its parent, or
-        no temp folder, raises CallFailed."""
+        no temp folder, fails the check."""
         temp = claude.user_temp()
         if not temp:
-            raise codex.CallFailed(NO_TEMP)
+            raise codex.SandboxProblem(NO_TEMP)
         parent = Path(temp[0]) / codex.PROFILE
         folder = parent / codex_folder_name(Path.cwd(), self.name)
         for path in (parent, folder):
             if path.is_symlink():
-                raise codex.CallFailed(LINKED.replace("{path}", str(path)))
+                raise codex.SandboxProblem(LINKED.replace("{path}", str(path)))
         return folder
 
     def codex_sandbox(self) -> codex.Sandbox | None:
         """Codex's folder, made if missing, and its profile's rules for
-        one call; None for a review whose Codex is read-only."""
-        if not self.state.get("codex_folder"):
+        one call, checked at the command's first Codex call; None for a
+        review whose Codex is read-only. A failed check stops the run, or,
+        when the pending operation already offered read-only, takes it."""
+        if not self.state.get("codex_folder") or self.st.get(
+            "codex_read_only"
+        ):
             return None
-        folder = self.codex_folder()
         try:
-            folder.mkdir(parents=True, exist_ok=True)
-        except OSError as exc:
-            raise codex.CallFailed(
-                NOT_MADE.replace("{folder}", str(folder)).replace(
-                    "{error}", str(exc)
-                )
-            ) from exc
-        named = self.codex_named()
-        return codex.Sandbox(folder, codex.rules(folder, Path.cwd(), named))
+            folder = self.codex_folder()
+            try:
+                folder.mkdir(parents=True, exist_ok=True)
+            except OSError as exc:
+                raise codex.SandboxProblem(
+                    NOT_MADE.replace("{folder}", str(folder)).replace(
+                        "{error}", str(exc)
+                    )
+                ) from exc
+            named = self.codex_named()
+            rules = codex.rules(folder, Path.cwd(), named)
+            sandbox = codex.Sandbox(folder, rules)
+            if not self.sandbox_checked:
+                codex.check(sandbox, Path.cwd())
+                self.sandbox_checked = True
+        except codex.SandboxProblem as exc:
+            self.check_failed(str(exc))
+            return None
+        op = self.st["op"]
+        if op and op.pop("codex_read_only_offer", None):
+            self.save()
+        return sandbox
+
+    def check_failed(self, reason: str) -> None:
+        """Stop with exit 3 and record the offer on the pending operation,
+        so dropping the operation drops it. If it was already offered, the
+        retry is the user's go-ahead: Codex is read-only from now on."""
+        op = self.st["op"]
+        if op and op.pop("codex_read_only_offer", None):
+            self.st["codex_read_only"] = reason
+            self.switched = reason
+            self.save()
+            print(SWITCHED.replace("{reason}", reason), file=sys.stderr)
+            return
+        if op:
+            op["codex_read_only_offer"] = reason
+            self.save()
+        raise codex.CallFailed(CHECK_STOP.replace("{reason}", reason))
+
+    def switch_notice(self) -> None:
+        """Repeat a switch to read-only after the command's last line."""
+        if self.switched:
+            print(SWITCHED_NOTICE.replace("{reason}", self.switched))
 
     def remove_codex_folder(self) -> None:
         """Remove Codex's folder once the plan is decided, best-effort: a
@@ -423,7 +484,7 @@ class Runner:
             return
         try:
             folder = self.codex_folder()
-        except codex.CallFailed as exc:
+        except codex.SandboxProblem as exc:
             print(
                 f"xreview: Codex's folder wasn't removed: {exc}",
                 file=sys.stderr,
@@ -1925,8 +1986,11 @@ def run(
     timeout: int | None = None,
 ) -> None:
     runner = Runner(name, retry, alone, model, effort, timeout)
-    with Lock(runner.review), awake(runner):
-        runner.run()
+    try:
+        with Lock(runner.review), awake(runner):
+            runner.run()
+    finally:
+        runner.switch_notice()
 
 
 def at_stop(
@@ -1938,5 +2002,8 @@ def at_stop(
     timeout: int | None = None,
 ) -> None:
     runner = Runner(name, retry, timeout=timeout)
-    with Lock(runner.review), awake(runner):
-        runner.at_stop(kind, given, numbers)
+    try:
+        with Lock(runner.review), awake(runner):
+            runner.at_stop(kind, given, numbers)
+    finally:
+        runner.switch_notice()

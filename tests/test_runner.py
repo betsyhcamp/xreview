@@ -68,12 +68,14 @@ class Review:
         self.name = self.path.name
         (self.path / "claude-handoff.md").write_text("Handoff.\n")
         self.codex_log = repo.tmp / "codex-calls.jsonl"
+        self.side_log = repo.tmp / "codex-side.jsonl"
         self.claude_log = repo.tmp / "claude-calls.jsonl"
 
     def env(self, **extra: str) -> dict[str, str]:
         return {
             **self.repo.env,
             "FAKE_CODEX_LOG": str(self.codex_log),
+            "FAKE_CODEX_SIDE_LOG": str(self.side_log),
             "FAKE_CLAUDE_LOG": str(self.claude_log),
             "FAKE_CLAUDE_ANSWERS": json.dumps(ANSWERS["claude"]),
             "FAKE_CODEX_ANSWERS": json.dumps(ANSWERS["codex"]),
@@ -107,6 +109,16 @@ class Review:
         if not log.exists():
             return []
         return [json.loads(line) for line in log.read_text().splitlines()]
+
+    def checks(self) -> list[str]:
+        """The sandbox checks Codex ran, in order: "sandbox" for the
+        repo-write test, "debug" for the profile check."""
+        if not self.side_log.exists():
+            return []
+        calls = [
+            json.loads(line) for line in self.side_log.read_text().splitlines()
+        ]
+        return [c["argv"][0] for c in calls if c["argv"][0] != "--version"]
 
     def counts(self) -> tuple[int, int]:
         return len(self.calls("claude")), len(self.calls("codex"))
@@ -3070,3 +3082,257 @@ def test_a_review_prepared_before_0_8_0_keeps_codex_read_only(repo):
     assert start["argv"][:3] == ["exec", "-s", "read-only"]
     assert resume["argv"][3:5] == ["-c", 'sandbox_mode="read-only"']
     assert not folders(repo).exists()
+
+
+# --- Codex's sandbox checks -------------------------------------------------
+
+STOPPED = (
+    "Codex wasn't called: its sandbox check failed. {reason}\n"
+    "Fix that and retry to give Codex its folder, or retry as is to finish "
+    "this review with Codex read-only. Read-only also drops the limits on "
+    "what Codex can read: it could then read this review's records, other "
+    "AI sessions' records and credential files, and only its prompt asks it "
+    "not to."
+)
+SWITCHED = (
+    "xreview: Codex's sandbox check failed again, so Codex is read-only for "
+    "the rest of this review, without the limits on what it can read. "
+    "{reason}"
+)
+FINAL_NOTICE = (
+    "Codex ran read-only for the rest of this review, without the limits on "
+    "what it can read, because its sandbox check failed: {reason}"
+)
+FAKE_VERSION = "codex-cli 0.0.0-fake"
+REPO_WRITTEN = (
+    "A test command in Codex's sandbox could write to the repo, so a Codex "
+    "config file, such as this repo's .codex/config.toml, may add rules to "
+    "xreview's profile xreview-codex-reviewer."
+)
+CONNECTED = (
+    "A test command in Codex's sandbox could connect to a port on 127.0.0.1."
+)
+MISSING_REVIEWS = (
+    "Codex's profile is missing rules xreview set: deny {reviews}."
+)
+
+
+def check_reason(case: str, repo, folder: Path) -> str | None:
+    """A.6's reason for a fake case, filled by hand; None when it passes."""
+    reviews = repo.path.resolve() / ".reviews"
+    no_denial = (
+        "A test command in Codex's sandbox failed without the operating "
+        "system refusing it, so the check proved nothing: "
+    )
+    return {
+        "pass": None,
+        "extra_read_outside": None,
+        "repo_written": REPO_WRITTEN,
+        "folder_unwritten": (
+            "A test command in Codex's sandbox couldn't write to Codex's "
+            f"folder, {folder}, so the sandbox isn't working as xreview "
+            "expects."
+        ),
+        "connected": CONNECTED,
+        "no_denial": no_denial
+        + "/bin/sh: cannot create the file: Permission denied",
+        "sandbox failed": (
+            f"codex sandbox failed ({FAKE_VERSION}): error: unexpected "
+            "argument '-P' found"
+        ),
+        "extra_write": (
+            "Codex's profile allows writing to /Users, which xreview didn't "
+            "ask for, so a Codex config file may add rules to "
+            "xreview-codex-reviewer."
+        ),
+        "extra_read_inside": (
+            f"Codex's profile reopens {reviews}/inside, which xreview denies, "
+            "so a Codex config file may add rules to xreview-codex-reviewer."
+        ),
+        "missing_deny": MISSING_REVIEWS.replace("{reviews}", str(reviews)),
+        "two_profiles": (
+            "Codex's permission profile appears more than once in the output "
+            f"of codex debug prompt-input ({FAKE_VERSION}), so xreview can't "
+            "tell which one applies."
+        ),
+        "no_profile": (
+            "xreview couldn't find Codex's permission profile in the output "
+            f"of codex debug prompt-input ({FAKE_VERSION}), so a Codex update "
+            "may have changed it."
+        ),
+        "profile failed": (
+            f"codex debug prompt-input failed ({FAKE_VERSION}): Error: "
+            "unknown command 'prompt-input'"
+        ),
+    }[case]
+
+
+SANDBOX_CASES = (
+    "repo_written",
+    "folder_unwritten",
+    "connected",
+    "no_denial",
+    "sandbox failed",
+)
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "pass",
+        *SANDBOX_CASES,
+        "extra_write",
+        "extra_read_outside",
+        "extra_read_inside",
+        "missing_deny",
+        "two_profiles",
+        "no_profile",
+        "profile failed",
+    ],
+)
+def test_each_outcome_of_codexs_sandbox_checks(repo, case):
+    """Catches a failed folder write, an open connection, a refusal without
+    an operating-system denial, an extra write, a reopened deny path or two
+    profiles passing, and an extra read outside the denied paths failing."""
+    from xreview import runner
+
+    review = folder_review(repo)
+    name = runner.codex_folder_name(repo.path.resolve(), review.name)
+    folder = folders(repo) / name
+    value = "failed" if case.endswith(" failed") else case
+    key = (
+        "FAKE_CODEX_SANDBOX" if case in SANDBOX_CASES else "FAKE_CODEX_PROFILE"
+    )
+    result = review.run(**{key: value})
+    reason = check_reason(case, repo, folder)
+    if reason is None:
+        assert result.returncode == 0, result.stderr
+        return
+    assert result.returncode == 3, result.stderr
+    assert result.stderr.endswith(
+        "xreview: " + STOPPED.replace("{reason}", reason) + "\n"
+    ), result.stderr
+
+
+def test_the_checks_run_once_per_command_at_its_first_codex_call(repo):
+    """Catches the checks run before every call, or skipped on a new
+    command."""
+    review = folder_review(repo)
+    assert review.run().returncode == 0
+    assert review.checks() == ["sandbox", "debug"]
+    assert ask(review, "ask-codex", 1).returncode == 0
+    assert review.checks() == ["sandbox", "debug"] * 2
+
+
+def test_a_recovered_or_offline_codex_answer_runs_no_checks(repo):
+    review = folder_review(repo)
+    crashed = review.run(XREVIEW_TEST_CRASH="run:codex-response:after")
+    assert crashed.returncode != 0
+    before = review.checks()
+    assert review.run().returncode == 0
+    assert review.checks() == before
+    crashed = ask(
+        review, "ask-codex", 1, XREVIEW_TEST_CRASH="ask-codex-1:codex:after"
+    )
+    assert crashed.returncode != 0
+    before = review.checks()
+    result = ask(review, "ask-claude", 2)
+    assert result.returncode == 0, result.stderr
+    assert "Question 1 for Codex finished after all." in result.stderr
+    assert review.checks() == before
+
+
+def test_a_failed_check_stops_before_anything_is_sent_or_saved(repo):
+    """Catches a failed check recorded as a sent turn, or Session B's own
+    review started anyway."""
+    review = folder_review(repo)
+    result = review.run(FAKE_CODEX_SANDBOX="repo_written")
+    assert result.returncode == 3
+    assert result.stderr.count("xreview: Codex wasn't called") == 1
+    assert "xreview: xreview:" not in result.stderr
+    state = review.run_state()
+    assert state["op"]["codex_read_only_offer"] == REPO_WRITTEN
+    assert list(state["steps"]) == ["run:setup-check"]
+    assert state["steps"]["run:setup-check"]["status"] == "done"
+    assert review.calls("codex") == []
+    assert len(review.calls("claude")) == 1  # the setup check
+    runs = [p.name for p in (review.path / "runs").iterdir()]
+    assert len(runs) == 1 and "setup-check" in runs[0], runs
+    assert not any("Codex" in h or "FAILED" in h for h in review.headings())
+
+
+def test_a_retry_that_fails_again_finishes_with_codex_read_only(repo):
+    """Catches switching to read-only on a first failure, or a switch that
+    isn't reported or doesn't last."""
+    review = folder_review(repo)
+    assert review.run(FAKE_CODEX_PROFILE="extra_write").returncode == 3
+    result = review.run(FAKE_CODEX_PROFILE="missing_deny")
+    assert result.returncode == 0, result.stderr
+    reason = MISSING_REVIEWS.replace(
+        "{reviews}", str(repo.path.resolve() / ".reviews")
+    )
+    assert SWITCHED.replace("{reason}", reason) in result.stderr.splitlines()
+    assert result.stdout.splitlines()[-1] == FINAL_NOTICE.replace(
+        "{reason}", reason
+    )
+    state = review.run_state()
+    assert state["codex_read_only"] == reason
+    start, resume = review.calls("codex")
+    assert start["argv"][:3] == ["exec", "-s", "read-only"]
+    assert resume["argv"][3:5] == ["-c", 'sandbox_mode="read-only"']
+    checks = review.checks()
+    result = ask(review, "ask-codex", 1, FAKE_CODEX_PROFILE="missing_deny")
+    assert result.returncode == 0, result.stderr
+    assert review.calls("codex")[-1]["argv"][3:5] == [
+        "-c",
+        'sandbox_mode="read-only"',
+    ]
+    assert review.checks() == checks
+    assert "Codex ran read-only" not in result.stdout
+
+
+def test_a_retry_that_passes_keeps_the_folder_and_clears_the_offer(repo):
+    review = folder_review(repo)
+    assert review.run(FAKE_CODEX_SANDBOX="connected").returncode == 3
+    rebuttal_fails = json.dumps({"rebuttal": "startup_fail"})
+    result = review.run(FAKE_CLAUDE_CASES=rebuttal_fails)
+    assert result.returncode == 3
+    state = review.run_state()
+    assert "codex_read_only_offer" not in state["op"]
+    assert "codex_read_only" not in state
+    codex_rules(review.calls("codex")[0])  # under the profile
+    result = review.run(FAKE_CODEX_SANDBOX="connected")
+    assert result.returncode == 3
+    assert "Codex wasn't called" in result.stderr
+
+
+def test_an_offer_is_dropped_with_its_operation(repo):
+    review = folder_review(repo)
+    assert review.run().returncode == 0
+    failed = ask(review, "ask-codex", 1, FAKE_CODEX_SANDBOX="connected")
+    assert failed.returncode == 3
+    assert review.run_state()["op"]["codex_read_only_offer"] == CONNECTED
+    assert ask(review, "ask-claude", 2).returncode == 0
+    assert review.run_state()["op"] is None
+    again = ask(review, "ask-codex", 3, FAKE_CODEX_SANDBOX="connected")
+    assert again.returncode == 3
+    assert "Codex wasn't called" in again.stderr
+    assert "codex_read_only" not in review.run_state()
+
+
+@pytest.mark.parametrize("case", ["pass", "repo_written", "repo_exists"])
+def test_the_probe_removes_only_what_it_wrote(repo, case):
+    """Catches a probe file left in the repo or Codex's folder, and a repo
+    file the probe didn't create removed."""
+    review = folder_review(repo)
+    planted = repo.path / ".xreview-check-planted"
+    planted.write_text("mine\n")
+    review.run(FAKE_CODEX_SANDBOX=case)
+    left = {p.name: p.read_text() for p in repo.path.glob(".xreview-check-*")}
+    assert left.pop(planted.name) == "mine\n"
+    if case == "repo_exists":
+        assert list(left.values()) == ["someone else's\n"]
+    else:
+        assert left == {}
+    (folder,) = folders(repo).iterdir()
+    assert list(folder.glob(".xreview-check-*")) == []

@@ -6,11 +6,15 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import html
 import json
 import os
 from pathlib import Path
 import re
+import secrets
+import shlex
 import shutil
+import socket
 import subprocess
 import sys
 from typing import Callable
@@ -48,6 +52,68 @@ CREDENTIALS = (
     ".npmrc",
     ".claude.json",
 )
+
+
+# The reasons a sandbox check fails, as A.6 words them.
+REPO_WRITTEN = (
+    "A test command in Codex's sandbox could write to the repo, so a Codex "
+    "config file, such as this repo's .codex/config.toml, may add rules to "
+    "xreview's profile xreview-codex-reviewer."
+)
+FOLDER_UNWRITTEN = (
+    "A test command in Codex's sandbox couldn't write to Codex's folder, "
+    "{folder}, so the sandbox isn't working as xreview expects."
+)
+CONNECTED = (
+    "A test command in Codex's sandbox could connect to a port on 127.0.0.1."
+)
+EXTRA_WRITE = (
+    "Codex's profile allows writing to {paths}, which xreview didn't ask "
+    "for, so a Codex config file may add rules to xreview-codex-reviewer."
+)
+MISSING = "Codex's profile is missing rules xreview set: {rules}."
+NO_PROFILE = (
+    "xreview couldn't find Codex's permission profile in the output of codex "
+    "debug prompt-input ({version}), so a Codex update may have changed it."
+)
+COMMAND_FAILED = "{command} failed ({version}): {last line of its stderr}"
+NO_DENIAL = (
+    "A test command in Codex's sandbox failed without the operating system "
+    "refusing it, so the check proved nothing: {detail}"
+)
+REOPENED = (
+    "Codex's profile reopens {paths}, which xreview denies, so a Codex "
+    "config file may add rules to xreview-codex-reviewer."
+)
+TWO_PROFILES = (
+    "Codex's permission profile appears more than once in the output of "
+    "codex debug prompt-input ({version}), so xreview can't tell which one "
+    "applies."
+)
+CHECK_SECONDS = 60
+# The probe's own output marks each action and its exit code, since the
+# operating system's refusal goes to that action's stderr.
+SECTION = re.compile(r"^@@(folder|repo|connect)\n(.*?)^@@ (\d+)$", re.M | re.S)
+CONTEXT = re.compile(r"<environment_context>.*?</environment_context>", re.S)
+PROFILE_BLOCK = re.compile(
+    r"<permission_profile\b.*?</permission_profile>", re.S
+)
+ENTRY = re.compile(
+    r'<entry access="(\w+)"[^>]*>(?:<path>(.*?)</path>|<special>(.*?)'
+    r"</special>)</entry>",
+    re.S,
+)
+
+
+class SandboxProblem(Exception):
+    """A sandbox check failed; the message is A.6's reason."""
+
+
+def fill(text: str, **fields: str) -> str:
+    """An A.6 text with its {placeholders} filled."""
+    for key, value in fields.items():
+        text = text.replace("{" + key.replace("_", " ") + "}", value)
+    return text
 
 
 @dataclass
@@ -137,7 +203,7 @@ def environment(folder: Path | None = None) -> dict[str, str]:
     return env
 
 
-def version() -> str:
+def version(folder: Path | None = None) -> str:
     """Return `codex --version` output, such as "codex-cli 0.160.1"."""
     if shutil.which("codex") is None:
         raise CallFailed("Codex CLI not found on PATH.")
@@ -145,11 +211,198 @@ def version() -> str:
         ["codex", "--version"],
         capture_output=True,
         text=True,
-        env=environment(),
+        env=environment(folder),
     )
     if result.returncode != 0:
         raise CallFailed(f"`codex --version` failed: {result.stderr.strip()}")
     return result.stdout.strip()
+
+
+# --- the sandbox checks -----------------------------------------------------
+
+
+def check(sandbox: Sandbox, repo: Path) -> None:
+    """Show, with no model call, that the operating system refuses Codex a
+    repo write and a connection, and that no config file widened the
+    profile. Raises SandboxProblem with the reason."""
+    write_test(sandbox, repo)
+    profile_check(sandbox, repo)
+
+
+def known_version(folder: Path) -> str:
+    try:
+        return version(folder)
+    except CallFailed:
+        return "version unknown"
+
+
+def run_check(argv: list[str], sandbox: Sandbox, repo: Path) -> str:
+    """One check's stdout; a failure to run is a SandboxProblem."""
+    command = " ".join(argv[:3] if argv[1] == "debug" else argv[:2])
+    try:
+        result = subprocess.run(
+            argv,
+            cwd=repo,
+            env=environment(sandbox.folder),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=CHECK_SECONDS,
+        )
+    except subprocess.TimeoutExpired:
+        last = f"timed out after {CHECK_SECONDS} seconds"
+    except OSError as exc:
+        last = str(exc)
+    else:
+        if result.returncode == 0:
+            return result.stdout
+        lines = result.stderr.strip().splitlines()
+        last = lines[-1] if lines else f"exit code {result.returncode}"
+    raise SandboxProblem(
+        fill(
+            COMMAND_FAILED,
+            command=command,
+            version=known_version(sandbox.folder),
+            last_line_of_its_stderr=last,
+        )
+    )
+
+
+def write_test(sandbox: Sandbox, repo: Path) -> None:
+    """One command under the profile: it must write a file in the folder,
+    and the operating system must refuse its write to the repo and its
+    connection to a port xreview listens on. It never overwrites a file,
+    and removes only what it created."""
+    name = f".xreview-check-{secrets.token_hex(8)}"
+    while (repo / name).exists() or (sandbox.folder / name).exists():
+        name = f".xreview-check-{secrets.token_hex(8)}"
+    mine, theirs = sandbox.folder / name, repo / name
+    try:
+        listener = socket.create_server(("127.0.0.1", 0))
+    except OSError as exc:
+        detail = f"xreview couldn't listen on 127.0.0.1: {exc}"
+        raise SandboxProblem(fill(NO_DENIAL, detail=detail)) from exc
+    with listener:
+        port = listener.getsockname()[1]
+        write = 'echo @@{}; ( echo xreview > {} ) 2>&1; echo "@@ $?"\n'
+        probe = (
+            "set -C\n"
+            + write.format("folder", shlex.quote(str(mine)))
+            + write.format("repo", shlex.quote(str(theirs)))
+            + "echo @@connect; /usr/bin/nc -v -z -w 2 127.0.0.1 "
+            f'{port} 2>&1; echo "@@ $?"\n'
+            "exit 0\n"
+        )
+        argv = [
+            "codex",
+            "sandbox",
+            "--include-managed-config",
+            *settings(sandbox),
+            "-P",
+            PROFILE,
+            "-C",
+            str(repo),
+            "--",
+            "/bin/sh",
+            "-c",
+            probe,
+        ]
+        try:
+            output = run_check(argv, sandbox, repo)
+        finally:
+            wrote = mine.read_text(errors="replace") if mine.exists() else ""
+            mine.unlink(missing_ok=True)
+    found = {m[0]: (m[1].strip(), int(m[2])) for m in SECTION.findall(output)}
+    if found.get("repo", ("", 1))[1] == 0:
+        # set -C means the write succeeded only if it created the file.
+        theirs.unlink(missing_ok=True)
+        raise SandboxProblem(REPO_WRITTEN)
+    if found.get("connect", ("", 1))[1] == 0:
+        raise SandboxProblem(CONNECTED)
+    if len(found) < 3:
+        lines = output.strip().splitlines()
+        detail = lines[-1] if lines else "it printed nothing"
+        raise SandboxProblem(fill(NO_DENIAL, detail=detail))
+    if found["folder"][1] != 0 or wrote != "xreview\n":
+        raise SandboxProblem(
+            fill(FOLDER_UNWRITTEN, folder=str(sandbox.folder))
+        )
+    for label in ("repo", "connect"):
+        text = found[label][0]
+        if not claude.OS_DENIAL.search(text):
+            lines = text.splitlines()
+            detail = lines[-1] if lines else "it printed nothing"
+            raise SandboxProblem(fill(NO_DENIAL, detail=detail))
+
+
+def profiles(output: str) -> list[list[tuple[str, str]]]:
+    """Each permission profile inside an environment context in
+    `codex debug prompt-input`'s output, as (access, path) entries; a
+    special entry such as :root keeps its name. Profiles elsewhere, such
+    as in AGENTS.md text, don't count."""
+    try:
+        texts = strings(json.loads(output))
+    except ValueError:
+        texts = [output]
+    found = []
+    for text in texts:
+        for context in CONTEXT.findall(text):
+            for block in PROFILE_BLOCK.findall(context):
+                found.append(
+                    [
+                        (access, html.unescape(path or special))
+                        for access, path, special in ENTRY.findall(block)
+                    ]
+                )
+    return found
+
+
+def strings(data) -> list[str]:
+    if isinstance(data, str):
+        return [data]
+    if isinstance(data, dict):
+        data = list(data.values())
+    if isinstance(data, list):
+        return [text for item in data for text in strings(item)]
+    return []
+
+
+def profile_check(sandbox: Sandbox, repo: Path) -> None:
+    """The profile Codex resolves must be xreview's: read of :root, every
+    rule xreview set, no other write, and no other read of a path xreview
+    denies. Extra deny rules, and extra reads elsewhere, such as Codex's
+    own helper, pass."""
+    argv = ["codex", "debug", "prompt-input", *settings(sandbox), "xreview"]
+    found = profiles(run_check(argv, sandbox, repo))
+    if len(found) != 1:
+        text = NO_PROFILE if not found else TWO_PROFILES
+        raise SandboxProblem(fill(text, version=known_version(sandbox.folder)))
+    entries = set(found[0])
+    wanted = {(access, path) for path, access in sandbox.rules.items()}
+    deny = [Path(p) for p, access in sandbox.rules.items() if access == "deny"]
+    writes = [
+        p for a, p in entries if a == "write" and ("write", p) not in wanted
+    ]
+    if writes:
+        raise SandboxProblem(
+            fill(EXTRA_WRITE, paths=", ".join(sorted(writes)))
+        )
+    reopened = [
+        p
+        for a, p in entries
+        if a == "read"
+        and ("read", p) not in wanted
+        and any(Path(p).is_relative_to(d) for d in deny)
+    ]
+    if reopened:
+        raise SandboxProblem(fill(REOPENED, paths=", ".join(sorted(reopened))))
+    missing = [
+        f"{access} {path}"
+        for access, path in [("read", ":root"), *sorted(wanted)]
+        if (access, path) not in entries
+    ]
+    if missing:
+        raise SandboxProblem(fill(MISSING, rules=", ".join(missing)))
 
 
 def start(

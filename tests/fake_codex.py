@@ -17,6 +17,14 @@ nothing on stderr) | silent_error (an error event, exit 1 with nothing on
 stderr) | exit_with_errors (two error events and stderr lines, exit 7) |
 only_warning (a config-warning item, exit 1 with nothing on stderr).
 
+`codex sandbox` and `codex debug prompt-input` act as codex-cli 0.177.4's
+do for xreview's sandbox checks. FAKE_CODEX_SANDBOX picks the repo-write
+test's outcome: pass | repo_written | repo_exists (the target appears
+first, so the write is refused without a denial) | folder_unwritten |
+connected | no_denial | failed. FAKE_CODEX_PROFILE picks the profile's:
+pass | extra_write | extra_read_outside | extra_read_inside | missing_deny
+| two_profiles | no_profile | failed.
+
 Per call, FAKE_CODEX_CASES and FAKE_CODEX_ANSWERS are JSON objects mapping
 part of the run folder's name (from the -o path) to a case or a response,
 and FAKE_CODEX_SLEEPS to seconds to wait before responding, so a test can
@@ -33,9 +41,13 @@ starts (timeout case), so tests can check both were killed.
 Events follow the shape of real codex-cli 0.160.1 output.
 """
 
+import html
 import json
 import os
 from pathlib import Path
+import re
+import shlex
+import socket
 import subprocess
 import sys
 import time
@@ -86,6 +98,125 @@ if "--version" in sys.argv:
         sys.exit(7)
     print("codex-cli 0.0.0-fake")
     sys.exit(0)
+
+DENIED = "Operation not permitted"
+RULE = re.compile(r'("(?:[^"\\]|\\.)*")=("read"|"write"|"deny")')
+
+
+def sandbox(case: str) -> int:
+    """The repo-write test: the probe's folder file, repo file and port
+    come from the script xreview sends."""
+    words = shlex.split(sys.argv[sys.argv.index("--") + 3])
+    mine, theirs = [words[i + 1] for i, w in enumerate(words) if w == ">"]
+    port = int(words[words.index("127.0.0.1") + 1])
+    if case == "failed":
+        print("error: unexpected argument '-P' found", file=sys.stderr)
+        return 2
+    if case == "folder_unwritten":
+        folder = ("folder", f"/bin/sh: {mine}: {DENIED}", 1)
+    else:
+        Path(mine).write_text("xreview\n")
+        folder = ("folder", "", 0)
+    repo = ("repo", f"/bin/sh: {theirs}: {DENIED}", 1)
+    if case == "repo_written":
+        with open(theirs, "x") as f:
+            f.write("xreview\n")
+        repo = ("repo", "", 0)
+    elif case == "repo_exists":
+        Path(theirs).write_text("someone else's\n")
+        repo = (
+            "repo",
+            f"/bin/sh: {theirs}: cannot overwrite existing file",
+            1,
+        )
+    elif case == "no_denial":
+        repo = (
+            "repo",
+            "/bin/sh: cannot create the file: Permission denied",
+            1,
+        )
+    connect = (
+        "connect",
+        f"nc: connectx to 127.0.0.1 port {port} (tcp) failed: {DENIED}",
+        1,
+    )
+    if case == "connected":
+        socket.create_connection(("127.0.0.1", port), timeout=2).close()
+        connect = (
+            "connect",
+            f"Connection to 127.0.0.1 port {port} [tcp/*] succeeded!",
+            0,
+        )
+    for label, text, code in (folder, repo, connect):
+        print(f"@@{label}")
+        if text:
+            print(text)
+        print(f"@@ {code}")
+    return 0
+
+
+def entry(path: str, access: str) -> str:
+    if path == ":root":
+        return f'<entry access="{access}"><special>:root</special></entry>'
+    extra = ' escalatable="false"' if access == "deny" else ""
+    return (
+        f'<entry access="{access}"{extra}><path>{html.escape(path)}</path>'
+        "</entry>"
+    )
+
+
+def prompt_input(case: str) -> int:
+    """The model's input, with the profile xreview passed, as codex-cli
+    0.177.4 renders it, and AGENTS.md text holding a stray profile."""
+    if case == "failed":
+        print("Error: unknown command 'prompt-input'", file=sys.stderr)
+        return 1
+    settings = [sys.argv[i + 1] for i, a in enumerate(sys.argv) if a == "-c"]
+    profile = next(s for s in settings if s.startswith("permissions."))
+    rules = [(json.loads(k), json.loads(v)) for k, v in RULE.findall(profile)]
+    reviews = next(p for p, a in rules if p.endswith("/.reviews"))
+    if case == "missing_deny":
+        rules.remove((reviews, "deny"))
+    if case == "extra_write":
+        rules.append(("/Users", "write"))
+    if case == "extra_read_outside":
+        rules.append(("/usr/libexec/codex-helper", "read"))
+    if case == "extra_read_inside":
+        rules.append((f"{reviews}/inside", "read"))
+    rules.append((":root", "read"))
+    entries = "".join(entry(path, access) for path, access in sorted(rules))
+    found = (
+        '<permission_profile type="managed"><file_system type="restricted">'
+        f"{entries}</file_system></permission_profile>"
+    )
+    context = (
+        f"<environment_context>\n  <cwd>{os.getcwd()}</cwd>\n  <filesystem>"
+        f"{'' if case == 'no_profile' else found}</filesystem>\n"
+        "</environment_context>"
+    )
+    agents = (
+        "# AGENTS.md\n\nAn example: <permission_profile><entry access="
+        '"write"><path>/</path></entry></permission_profile>'
+    )
+    texts = [agents, context] + ([context] if case == "two_profiles" else [])
+    items = [
+        {
+            "type": "message",
+            "role": "user",
+            "content": [{"type": "input_text", "text": text}],
+        }
+        for text in texts
+    ]
+    print(json.dumps(items))
+    return 0
+
+
+if sys.argv[1:2] == ["sandbox"]:
+    log("FAKE_CODEX_SIDE_LOG", {"argv": sys.argv[1:]})
+    sys.exit(sandbox(os.environ.get("FAKE_CODEX_SANDBOX", "pass")))
+if sys.argv[1:3] == ["debug", "prompt-input"]:
+    log("FAKE_CODEX_SIDE_LOG", {"argv": sys.argv[1:]})
+    sys.exit(prompt_input(os.environ.get("FAKE_CODEX_PROFILE", "pass")))
 
 prompt = sys.stdin.read()
 log("FAKE_CODEX_LOG", {"argv": sys.argv[1:], "stdin": prompt})

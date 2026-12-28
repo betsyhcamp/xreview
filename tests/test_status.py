@@ -6,7 +6,14 @@ import json
 
 import pytest
 
-from test_runner import SESSION, Review, with_decisions
+from test_runner import (
+    CONNECTED,
+    MISSING_REVIEWS,
+    SESSION,
+    Review,
+    folder_review,
+    with_decisions,
+)
 
 
 SCREEN = 16  # lines: "about 15"
@@ -222,3 +229,25 @@ def test_a_held_own_review_is_marked_while_codex_works(repo):
         for line in lines
     ), lines
     assert not any("held until" in line for line in status(review))
+
+
+def test_status_shows_a_waiting_offer_then_the_read_only_fallback(repo):
+    """Catches a waiting offer, or Codex left read-only, missing from
+    status."""
+    review = folder_review(repo)
+    assert review.run(FAKE_CODEX_SANDBOX="connected").returncode == 3
+    assert (
+        f"Codex's sandbox check failed: {CONNECTED} Retrying after a fix "
+        "gives Codex its folder; retrying as is finishes this review with "
+        "Codex read-only, without the limits on what it can read."
+    ) in status(review)
+    assert review.run(FAKE_CODEX_PROFILE="missing_deny").returncode == 0
+    reason = MISSING_REVIEWS.replace(
+        "{reviews}", str(repo.path.resolve() / ".reviews")
+    )
+    lines = status(review)
+    assert (
+        "Codex is read-only for the rest of this review, without the limits "
+        f"on what it can read: its sandbox check failed. {reason}"
+    ) in lines
+    assert not any("Retrying after a fix" in line for line in lines)

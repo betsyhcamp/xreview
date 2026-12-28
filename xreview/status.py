@@ -18,6 +18,16 @@ from . import cli, procs, runner, wake
 from .providers import claude, codex
 
 FINISHED_SHOWN = 5
+# Codex's sandbox check: read-only from a retry on, or an offer waiting.
+READ_ONLY = (
+    "Codex is read-only for the rest of this review, without the limits on "
+    "what it can read: its sandbox check failed. {reason}"
+)
+OFFERED = (
+    "Codex's sandbox check failed: {reason} Retrying after a fix gives Codex "
+    "its folder; retrying as is finishes this review with Codex read-only, "
+    "without the limits on what it can read."
+)
 
 
 def duration(seconds: float) -> str:
@@ -115,6 +125,11 @@ def lines_for(job: runner.Runner) -> list[str]:
                 )
     for label in st.get("dropped", [])[-2:]:
         lines.append(f"Dropped: {label}, with nothing resent.")
+    offer = (st["op"] or {}).get("codex_read_only_offer")
+    if st.get("codex_read_only"):
+        lines.append(READ_ONLY.replace("{reason}", st["codex_read_only"]))
+    elif offer:
+        lines.append(OFFERED.replace("{reason}", offer))
     if st.get("held"):
         lines.append(
             f"Held: a Decided Plan with {st['held']['groups']} groups, "
