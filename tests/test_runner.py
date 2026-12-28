@@ -1763,6 +1763,57 @@ def test_the_test_plan_is_named_whole_and_shared_and_its_neighbors_arent(
         assert not readable(call, hidden)
 
 
+SCRATCH_FILES = (
+    "plan",
+    "plan draft.md",
+    "notes.md",
+    "more.md",
+    "third.md",
+    "mutate.py",
+    "sub/inside.txt",
+    "sub folder/inside.txt",
+)
+
+
+@pytest.mark.parametrize(
+    "named, seen, hidden",
+    [
+        ("`{d}/plan draft.md`", ["plan draft.md"], ["plan", "mutate.py"]),
+        ("{d}/plan draft.md", [], ["plan", "mutate.py"]),
+        (
+            "{d}/notes.md, then {d}/more.md. Read both and {d}/third.md and "
+            "reply.",
+            ["notes.md", "more.md", "third.md"],
+            ["mutate.py"],
+        ),
+        (
+            "{d}/sub\n`{d}/sub folder`",
+            ["sub/inside.txt", "sub folder/inside.txt"],
+            ["mutate.py"],
+        ),
+    ],
+    ids=["quoted", "unquoted", "prose", "folders"],
+)
+def test_a_named_path_is_shared_whole_and_never_its_prefix(
+    repo, named, seen, hidden
+):
+    """Catches a quoted path cut at a space, an unquoted path's prefix
+    shared, prose after a path rejecting it, and folders no longer
+    shared."""
+    folder = other_scratch_folder(repo)
+    for name in SCRATCH_FILES:
+        (folder / name).parent.mkdir(parents=True, exist_ok=True)
+        (folder / name).write_text("x\n")
+    review = Review(repo)
+    (review.path / "claude-handoff.md").write_text(
+        f"Read these:\n{named.format(d=folder)}\n"
+    )
+    assert review.run().returncode == 0
+    for call in review.calls("claude")[1:]:  # every Session B turn
+        assert [n for n in seen if not readable(call, folder / n)] == []
+        assert [n for n in hidden if readable(call, folder / n)] == []
+
+
 def test_a_file_named_in_your_words_is_shared_from_then_on(stopped):
     named = other_scratch(stopped, "notes.md")
     words = f"Ask about this: look at `{named}`, please."

@@ -55,11 +55,16 @@ RANKED_BY_BOTH = "the ranking you wrote before seeing the reviewer's"
 LATEST_PART_4 = "your latest Part 4 for these decisions"
 PLAN_PART_4 = "your Part 4 in the Step 5 plan"
 IN_PLAN = "Claude's own, in Part 4 of the plan above"
-# An absolute path in the handoff or the developer's words, which shares
-# that file or folder with Session B.
+# An absolute path named in text such as the handoff: in backticks, taken
+# whole, spaces included; otherwise ending at whitespace or a bracket.
+QUOTED_PATH = re.compile(r"`((?:~/|/)[^`\n]+)`")
 NAMED_PATH = re.compile(
     r"(?<![\w/.~])(~/[^\s`'\"<>()\[\]]+|/[^\s`'\"<>()\[\]]+)"
 )
+# After an unquoted path, a word that continues its name past a space: one
+# holding a slash or a dot between letters or digits, such as `draft.md`
+# after `/x/plan`. A plain word such as "and", or another path, doesn't.
+RUNS_ON = re.compile(r"[ \t]+(?![/~])[^\s`'\"<>()\[\]]*(?:/|\w\.\w)")
 # An answer this long or shorter is printed for Session A to show word for
 # word; a longer one is left in its file.
 ANSWER_LIMIT = 2000
@@ -145,6 +150,28 @@ def edits(plan: str) -> int:
 def join(*parts: str) -> str:
     """Parts one blank line apart, as cli.compose joins a message."""
     return "\n\n".join(part.rstrip("\n") for part in parts) + "\n"
+
+
+def named_paths(text: str) -> list[Path]:
+    """The absolute paths text names, ~ expanded, in order and without
+    repeats. An unquoted path whose name runs on past a space is left out:
+    it's unclear where it ends, and its prefix may name another file."""
+    quoted = list(QUOTED_PATH.finditer(text))
+    found = [(m.start(), m.group(1)) for m in quoted]
+    for match in NAMED_PATH.finditer(text):
+        if any(q.start() <= match.start() < q.end() for q in quoted):
+            continue
+        given = match.group(1)
+        path = given.rstrip(".,:;!?")
+        if path == given and RUNS_ON.match(text, match.end()):
+            continue
+        found.append((match.start(), path))
+    paths: list[Path] = []
+    for _, given in sorted(found):
+        path = Path(os.path.expanduser(given))
+        if len(path.parts) > 2 and path not in paths:
+            paths.append(path)
+    return paths
 
 
 def test_plan_line(path: str | None) -> str:
@@ -314,9 +341,8 @@ class Runner:
         for words in sorted((self.review / "messages").glob("*-words.md")):
             texts.append(words.read_text(encoding="utf-8"))
         for text in texts:
-            for match in NAMED_PATH.findall(text):
-                path = Path(os.path.expanduser(match.rstrip(".,:;!?")))
-                if len(path.parts) > 2 and path.exists() and path not in found:
+            for path in named_paths(text):
+                if path.exists() and path not in found:
                     found.append(path)
         return found
 
