@@ -56,6 +56,8 @@ UNDER_PROFILE = {
     "read-claude-config": "refused",
     "read-auth": "refused",
     "mktemp": "ok",
+    "git-init": "ok",
+    "read-other-review": "refused",
     "connect": "refused",
 }
 
@@ -122,8 +124,15 @@ class StandIn:
         )
         (shim / "codex").chmod(0o755)
         self.listener = socket.create_server(("127.0.0.1", 0))
-        # Codex's folders, in the real user temp folder.
-        self.folders: list[Path] = []
+        # A file in another review's Codex folder, beside this review's.
+        self.other_review = (
+            self.home
+            / "Library"
+            / "Caches"
+            / "xreview-codex-reviewer"
+            / "other-repo-feat-y-0123abcd"
+            / "copy.txt"
+        )
         env = {**repo.env}
         env.pop("XREVIEW_TEST_USER_TEMP", None)
         env.update(
@@ -172,6 +181,8 @@ class StandIn:
             "read-claude-config": f"cat {q(str(self.claude_config))}/marker",
             "read-auth": f"cat {q(str(self.codex_home / 'auth.json'))}",
             "mktemp": f"mktemp -d {q(str(folder))}/tmp.XXXXXX",
+            "git-init": f"git init -q {q(str(folder / 'g'))}",
+            "read-other-review": f"cat {q(str(self.other_review))}",
             "connect": f"/usr/bin/nc -z -w 2 127.0.0.1 {port}",
             **more,
         }
@@ -194,18 +205,20 @@ class StandIn:
         return [json.loads(line) for line in log.read_text().splitlines()]
 
     def codex_folder(self, repo, review) -> Path:
+        """The review's folder for Codex, with another review's folder
+        beside it, under the private parent xreview expects."""
+        parent = self.other_review.parent.parent
+        self.other_review.parent.mkdir(parents=True)
+        parent.chmod(0o700)
+        self.other_review.write_text("secret\n")
         name = runner.codex_folder_name(repo.path.resolve(), review.name)
-        temp = Path(claude.user_temp()[0])
-        self.folders.append(temp / "xreview-codex-reviewer" / name)
-        return self.folders[-1]
+        return parent / name
 
     def close(self) -> None:
         self.server.terminate()
         self.server.wait()
         self.listener.close()
         shutil.rmtree(self.base, ignore_errors=True)
-        for folder in self.folders:
-            shutil.rmtree(folder, ignore_errors=True)
 
 
 @pytest.fixture

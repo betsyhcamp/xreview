@@ -140,11 +140,13 @@ def denied(repo: Path) -> list[Path]:
 
 
 def rules(folder: Path, repo: Path, named: list[Path]) -> dict[str, str]:
-    """The profile's rules: write the folder, deny denied(repo), and
-    read the repo and its Git folders where a deny covers them, and each
-    named file. Folders aren't reopened. Two rules for one path keep the
-    one with the higher PRECEDENCE."""
-    deny = denied(repo)
+    """The profile's rules: write the folder, deny denied(repo) and the
+    other reviews' folders beside it as they are now, and read the repo and
+    its Git folders where a deny covers them, and each named file. Folders
+    aren't reopened. Two rules for one path keep the one with the higher
+    PRECEDENCE, so a listing that took in the folder fails the write test."""
+    others = folder.parent.iterdir() if folder.parent.is_dir() else []
+    deny = [*denied(repo), *sorted(p for p in others if p != folder)]
     places = [repo.resolve(), *claude.git_folders(repo)]
     read = [p for p in places if any(p.is_relative_to(d) for d in deny)]
     read += [path.resolve() for path in named if path.is_file()]

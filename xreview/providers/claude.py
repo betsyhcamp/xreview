@@ -416,7 +416,8 @@ def settings(
     the Explanatory and Learning styles add Insight blocks, which would
     go to Codex with Claude's replies. choices are the developer's model
     choices copied for the review; only the keys in CHOICES are used.
-    Codex's folder, if the review has one, is denied both ways."""
+    codex_folder, the parent of Codex's folders in a review that gives
+    Codex one, is denied both ways."""
     denied = [*blocked(repo, session, review, shared), *extra]
     rules = log_rules(config_dir().resolve() / "projects", shared)
     for path in denied:

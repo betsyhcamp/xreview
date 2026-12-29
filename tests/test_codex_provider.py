@@ -287,6 +287,17 @@ def test_the_profile_denies_records_and_credentials_and_reopens_the_rest(
     assert codex.rules(folder, repo.path, [])[str(folder)] == "deny"
 
 
+def test_other_reviews_folders_are_denied_and_this_ones_isnt(repo, places):
+    """Catches other reviews' Codex folders left readable, and this one's
+    denied with them."""
+    parent = places["HOME"] / "Library" / "Caches" / "xreview-codex-reviewer"
+    folder, other = parent / "this-1234abcd", parent / "other-repo-y-0123abcd"
+    for path in (folder, other):
+        path.mkdir(parents=True)
+    rules = codex.rules(folder, repo.path, [])
+    assert (rules[str(folder)], rules[str(other)]) == ("write", "deny")
+
+
 def test_a_temp_folder_lost_between_lookups_stops_the_call(
     repo, places, monkeypatch
 ):

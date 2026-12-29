@@ -2901,15 +2901,27 @@ PROFILE_END = "}, network={enabled=false}}"
 RULE = re.compile(r'("(?:[^"\\]|\\.)*")=("read"|"write"|"deny")')
 
 
-def folder_review(repo, spec: Path | None = None, plan: Path | None = None):
+def folder_review(
+    repo,
+    spec: Path | None = None,
+    plan: Path | None = None,
+    home: str = "home",
+):
     """A review whose Codex gets a folder: the test's folder stands in for
-    macOS's user temp folder, and holds the repo."""
-    repo.env = {**repo.env, "XREVIEW_TEST_USER_TEMP": str(repo.tmp.resolve())}
+    macOS's user temp folder and holds the repo and the test's own home."""
+    (repo.tmp / home).mkdir(exist_ok=True)
+    repo.env = {
+        **repo.env,
+        "XREVIEW_TEST_USER_TEMP": str(repo.tmp.resolve()),
+        "HOME": str(repo.tmp / home),
+    }
     return Review(repo, spec, plan)
 
 
 def folders(repo) -> Path:
-    return repo.tmp.resolve() / "xreview-codex-reviewer"
+    """The parent of Codex's folders, in the folder review's home."""
+    home = Path(repo.env["HOME"]).resolve()
+    return home / "Library" / "Caches" / "xreview-codex-reviewer"
 
 
 def codex_rules(call: dict) -> dict[str, str]:
@@ -3008,10 +3020,25 @@ def test_a_missing_codex_folder_is_made_again(repo):
     assert review.calls("codex")[-1]["env"]["TMPDIR"] == str(folder)
 
 
-@pytest.mark.parametrize("case", ["parent link", "folder link", "no temp"])
+def test_codexs_folder_works_in_a_home_folder_with_a_space(repo):
+    """Catches the folder's path unquoted in the probe or the profile."""
+    review = folder_review(repo, home="home with space")
+    result = review.run()
+    assert result.returncode == 0, result.stderr
+    (folder,) = folders(repo).iterdir()
+    assert " " in str(folder)
+    assert review.checks() == ["sandbox", "debug"]
+    for call in review.calls("codex"):
+        assert codex_rules(call)[str(folder)] == "write"
+        assert call["env"]["TMPDIR"] == str(folder)
+
+
+@pytest.mark.parametrize(
+    "case", ["parent link", "folder link", "open parent", "no temp"]
+)
 def test_a_link_or_no_temp_folder_stops_before_codex_is_called(repo, case):
-    """Catches a link at Codex's folder or its parent being followed, and
-    a review going on without the user temp folder."""
+    """Catches a link at Codex's folder or its parent followed, an open
+    parent used, and a run going on without the user temp folder."""
     from xreview import runner
 
     review = folder_review(repo)
@@ -3028,9 +3055,16 @@ def test_a_link_or_no_temp_folder_stops_before_codex_is_called(repo, case):
             "xreview couldn't find your temp folder: getconf "
             "DARWIN_USER_TEMP_DIR failed."
         )
+    elif case == "open parent":
+        parent.mkdir(parents=True)
+        parent.chmod(0o755)
+        reason = (
+            f"{parent} belongs to another user or is open to other users, so "
+            "xreview didn't use it for Codex's folder."
+        )
     else:
         link = parent if case == "parent link" else folder
-        link.parent.mkdir(parents=True, exist_ok=True)
+        link.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         link.symlink_to(target)
         reason = (
             f"A link at {link} could redirect Codex's folder, so xreview "
@@ -3383,18 +3417,15 @@ def test_the_probe_removes_only_what_it_wrote(repo, case):
 
 @pytest.mark.parametrize("has_folder", [True, False], ids=["folder", "old"])
 def test_every_session_b_call_is_kept_out_of_codexs_folder(repo, has_folder):
-    """Catches the setup check or a turn missing the block, and the block
-    added to a review whose Codex has no folder."""
-    from xreview import runner
-
+    """Catches the setup check or a turn missing the block on every review's
+    Codex folder, and the block added to a review whose Codex has none."""
     review = folder_review(repo)
     if not has_folder:
         state = json.loads((review.path / "state.json").read_text())
         del state["codex_folder"]
         (review.path / "state.json").write_text(json.dumps(state))
     assert review.run().returncode == 0
-    name = runner.codex_folder_name(repo.path.resolve(), review.name)
-    folder = str(folders(repo) / name)
+    folder = str(folders(repo))
     calls = review.calls("claude")
     assert len(calls) >= 5  # the setup check, then every turn
     for call in calls:

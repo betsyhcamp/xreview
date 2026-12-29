@@ -740,9 +740,10 @@ def test_credential_files_and_commands_are_refused_on_every_platform(
 
 
 def test_codexs_folder_is_blocked_both_ways_only_when_given(repo, folders):
-    """Catches Codex's folder blocked for reading but not writing, or
+    """Catches Codex's folders blocked for reading but not writing, or
     blocked in a review without one."""
-    folder = (repo.tmp / "temp" / "xreview-codex-reviewer" / "r").resolve()
+    caches = repo.tmp / "home" / "Library" / "Caches"
+    folder = (caches / "xreview-codex-reviewer").resolve()
     for given in (folder, None):
         found = claude.settings(repo.path, None, [], codex_folder=given)
         filesystem = found["sandbox"]["filesystem"]

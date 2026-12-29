@@ -98,11 +98,16 @@ DECIDED_PLAN = "Decided Plan"
 # The repo's own instruction files that go to Session B, which loads no
 # CLAUDE.md itself, when they're tracked at the repo root.
 INSTRUCTION_FILES = ("CLAUDE.md", ".claude/CLAUDE.md", "AGENTS.md")
-# Codex's folders (macOS) live in the user temp folder, one per review,
-# under a parent named like the profile.
+# Codex's folders (macOS), one per review, live in ~/Library/Caches under a
+# private parent named like the profile. Not in the user temp folder, which
+# Codex can't read: tools such as git init fail on an unreadable parent.
 FOLDER_NAME_LIMIT = 48
 LINKED = (
     "A link at {path} could redirect Codex's folder, so xreview didn't use it."
+)
+NOT_PRIVATE = (
+    "{path} belongs to another user or is open to other users, so xreview "
+    "didn't use it for Codex's folder."
 )
 NOT_MADE = "xreview couldn't make Codex's folder, {folder}: {error}"
 # When Codex's sandbox check fails: the stop that offers read-only, the
@@ -217,6 +222,11 @@ def named_paths(text: str) -> list[Path]:
         if len(path.parts) > 2 and path not in paths:
             paths.append(path)
     return paths
+
+
+def codex_folders() -> Path:
+    """The parent of every review's folder for Codex (macOS)."""
+    return Path.home().resolve() / "Library" / "Caches" / codex.PROFILE
 
 
 def codex_folder_name(repo: Path, review: str) -> str:
@@ -420,32 +430,28 @@ class Runner:
             texts.append(prompt.read_text(encoding="utf-8"))
         return found + [path for text in texts for path in named_paths(text)]
 
-    def codex_folder_in(self, temp: str) -> Path:
-        return (
-            Path(temp)
-            / codex.PROFILE
-            / codex_folder_name(Path.cwd(), self.name)
-        )
-
     def kept_from_session_b(self) -> Path | None:
-        """Codex's folder, which Session B mustn't read or write, where the
-        review gives Codex one."""
-        temp = claude.user_temp()
-        if not self.state.get("codex_folder") or not temp:
-            return None
-        return self.codex_folder_in(temp[0])
+        """The parent of every review's folder for Codex, which Session B
+        mustn't read or write, where the review gives Codex one."""
+        return codex_folders() if self.state.get("codex_folder") else None
 
     def codex_folder(self) -> Path:
-        """This review's folder for Codex, built from the resolved user
-        temp folder and not resolved again. A link at it or its parent, or
-        no temp folder, fails the check."""
-        temp = claude.user_temp()
-        if not temp:
-            raise codex.SandboxProblem(codex.NO_TEMP)
-        folder = self.codex_folder_in(temp[0])
-        for path in (folder.parent, folder):
-            if path.is_symlink():
-                raise codex.SandboxProblem(LINKED.replace("{path}", str(path)))
+        """This review's folder for Codex, built from the resolved home
+        folder and not resolved again, under a parent made private to the
+        user. A link at either, or a parent another user owns or other users
+        can open, fails the check."""
+        parent = codex_folders()
+        folder = parent / codex_folder_name(Path.cwd(), self.name)
+        if parent.is_symlink():
+            raise codex.SandboxProblem(LINKED.replace("{path}", str(parent)))
+        parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        info = parent.lstat()
+        if info.st_uid != os.getuid() or info.st_mode & 0o077:
+            raise codex.SandboxProblem(
+                NOT_PRIVATE.replace("{path}", str(parent))
+            )
+        if folder.is_symlink():
+            raise codex.SandboxProblem(LINKED.replace("{path}", str(folder)))
         return folder
 
     def codex_sandbox(self) -> codex.Sandbox | None:
