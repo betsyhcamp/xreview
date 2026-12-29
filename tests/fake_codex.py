@@ -19,11 +19,12 @@ only_warning (a config-warning item, exit 1 with nothing on stderr).
 
 `codex sandbox` and `codex debug prompt-input` act as codex-cli 0.177.4's
 do for xreview's sandbox checks. FAKE_CODEX_SANDBOX picks the repo-write
-test's outcome: pass | repo_written | repo_exists (the target appears
-first, so the write is refused without a denial) | folder_unwritten |
-connected | no_denial | failed. FAKE_CODEX_PROFILE picks the profile's:
-pass | extra_write | extra_read_outside | extra_read_inside | missing_deny
-| two_profiles | no_profile | failed.
+test's outcome: pass | repo_written | repo_written_failed (then exits 1) |
+repo_exists (the target appears first, then the probe's own set -C and
+repo write run) | folder_unwritten | connected | no_denial | failed.
+FAKE_CODEX_PROFILE picks the profile's: pass | extra_write |
+extra_read_outside | extra_read_inside | missing_deny | two_profiles |
+no_profile | failed.
 
 Per call, FAKE_CODEX_CASES and FAKE_CODEX_ANSWERS are JSON objects mapping
 part of the run folder's name (from the -o path) to a case or a response,
@@ -104,10 +105,12 @@ RULE = re.compile(r'("(?:[^"\\]|\\.)*")=("read"|"write"|"deny")')
 
 
 def sandbox(case: str) -> int:
-    """The repo-write test: the probe's folder file, repo file and port
-    come from the script xreview sends."""
-    words = shlex.split(sys.argv[sys.argv.index("--") + 3])
+    """The repo-write test: the probe's marker, folder file, repo file and
+    port come from the script xreview sends."""
+    script = sys.argv[sys.argv.index("--") + 3]
+    words = shlex.split(script)
     mine, theirs = [words[i + 1] for i, w in enumerate(words) if w == ">"]
+    marker = words[words.index(">") - 1]
     port = int(words[words.index("127.0.0.1") + 1])
     if case == "failed":
         print("error: unexpected argument '-P' found", file=sys.stderr)
@@ -115,20 +118,30 @@ def sandbox(case: str) -> int:
     if case == "folder_unwritten":
         folder = ("folder", f"/bin/sh: {mine}: {DENIED}", 1)
     else:
-        Path(mine).write_text("xreview\n")
+        Path(mine).write_text(marker + "\n")
         folder = ("folder", "", 0)
     repo = ("repo", f"/bin/sh: {theirs}: {DENIED}", 1)
-    if case == "repo_written":
+    if case in ("repo_written", "repo_written_failed"):
         with open(theirs, "x") as f:
-            f.write("xreview\n")
+            f.write(marker + "\n")
         repo = ("repo", "", 0)
+        if case == "repo_written_failed":
+            print("error: the sandbox stopped", file=sys.stderr)
+            return 1
     elif case == "repo_exists":
+        # The probe's own lines run, so its set -C decides whether the
+        # planted file is overwritten.
         Path(theirs).write_text("someone else's\n")
-        repo = (
-            "repo",
-            f"/bin/sh: {theirs}: cannot overwrite existing file",
-            1,
+        lines = [
+            line
+            for line in script.splitlines()
+            if line == "set -C" or line.startswith("echo @@repo")
+        ]
+        ran = subprocess.run(
+            ["/bin/sh", "-c", "\n".join(lines)], capture_output=True, text=True
         )
+        found = re.search(r"@@repo\n(.*?)@@ (\d+)", ran.stdout, re.S)
+        repo = ("repo", found[1].strip(), int(found[2]))
     elif case == "no_denial":
         repo = (
             "repo",

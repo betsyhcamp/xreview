@@ -3348,14 +3348,18 @@ def test_an_offer_is_dropped_with_its_operation(repo):
     assert "codex_read_only" not in review.run_state()
 
 
-@pytest.mark.parametrize("case", ["pass", "repo_written", "repo_exists"])
+@pytest.mark.parametrize(
+    "case", ["pass", "repo_written", "repo_written_failed", "repo_exists"]
+)
 def test_the_probe_removes_only_what_it_wrote(repo, case):
-    """Catches a probe file left in the repo or Codex's folder, and a repo
-    file the probe didn't create removed."""
+    """Catches a probe file left behind, even by a failed check, and a repo
+    file the probe didn't create overwritten or removed."""
     review = folder_review(repo)
     planted = repo.path / ".xreview-check-planted"
     planted.write_text("mine\n")
-    review.run(FAKE_CODEX_SANDBOX=case)
+    result = review.run(FAKE_CODEX_SANDBOX=case)
+    if case.startswith("repo_written"):
+        assert REPO_WRITTEN in result.stderr, result.stderr
     left = {p.name: p.read_text() for p in repo.path.glob(".xreview-check-*")}
     assert left.pop(planted.name) == "mine\n"
     if case == "repo_exists":

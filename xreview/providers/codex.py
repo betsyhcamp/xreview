@@ -264,11 +264,12 @@ def write_test(sandbox: Sandbox, repo: Path) -> None:
     """One command under the profile: it must write a file in the folder,
     and the operating system must refuse its write to the repo and its
     connection to a port xreview listens on. It never overwrites a file,
-    and removes only what it created."""
+    and removes only files holding its own random marker."""
     name = f".xreview-check-{secrets.token_hex(8)}"
     while (repo / name).exists() or (sandbox.folder / name).exists():
         name = f".xreview-check-{secrets.token_hex(8)}"
     mine, theirs = sandbox.folder / name, repo / name
+    marker = secrets.token_hex(16)
     try:
         listener = socket.create_server(("127.0.0.1", 0))
     except OSError as exc:
@@ -276,11 +277,11 @@ def write_test(sandbox: Sandbox, repo: Path) -> None:
         raise SandboxProblem(fill(NO_DENIAL, detail=detail)) from exc
     with listener:
         port = listener.getsockname()[1]
-        write = 'echo @@{}; ( echo xreview > {} ) 2>&1; echo "@@ $?"\n'
+        write = 'echo @@{}; ( echo {} > {} ) 2>&1; echo "@@ $?"\n'
         probe = (
             "set -C\n"
-            + write.format("folder", shlex.quote(str(mine)))
-            + write.format("repo", shlex.quote(str(theirs)))
+            + write.format("folder", marker, shlex.quote(str(mine)))
+            + write.format("repo", marker, shlex.quote(str(theirs)))
             + "echo @@connect; /usr/bin/nc -v -z -w 2 127.0.0.1 "
             f'{port} 2>&1; echo "@@ $?"\n'
             "exit 0\n"
@@ -299,15 +300,28 @@ def write_test(sandbox: Sandbox, repo: Path) -> None:
             "-c",
             probe,
         ]
+        failed = None
         try:
             output = run_check(argv, sandbox, repo)
+        except SandboxProblem as exc:
+            output, failed = "", exc
         finally:
             wrote = mine.read_text(errors="replace") if mine.exists() else ""
             mine.unlink(missing_ok=True)
+            # set -C keeps the probe from overwriting a file, so a repo file
+            # holding the marker is one the probe created.
+            written = (
+                theirs.is_file()
+                and theirs.read_text(errors="replace") == marker + "\n"
+            )
+            if written:
+                theirs.unlink()
+    if written:
+        raise SandboxProblem(REPO_WRITTEN)
+    if failed:
+        raise failed
     found = {m[0]: (m[1].strip(), int(m[2])) for m in SECTION.findall(output)}
     if found.get("repo", ("", 1))[1] == 0:
-        # set -C means the write succeeded only if it created the file.
-        theirs.unlink(missing_ok=True)
         raise SandboxProblem(REPO_WRITTEN)
     if found.get("connect", ("", 1))[1] == 0:
         raise SandboxProblem(CONNECTED)
@@ -315,7 +329,7 @@ def write_test(sandbox: Sandbox, repo: Path) -> None:
         lines = output.strip().splitlines()
         detail = lines[-1] if lines else "it printed nothing"
         raise SandboxProblem(fill(NO_DENIAL, detail=detail))
-    if found["folder"][1] != 0 or wrote != "xreview\n":
+    if found["folder"][1] != 0 or wrote != marker + "\n":
         raise SandboxProblem(
             fill(FOLDER_UNWRITTEN, folder=str(sandbox.folder))
         )
