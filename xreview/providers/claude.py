@@ -432,6 +432,8 @@ def settings(
             ((Path.home() / name).resolve(), True)
             for name in CREDENTIAL_FOLDERS
         ),
+        # Listed apart from Codex's home, whose block a named file reopens.
+        (codex_home().resolve() / "auth.json", False),
         *([(codex_folder, True)] if codex_folder else []),
     ]
     for path, folder in kept_out:

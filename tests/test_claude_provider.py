@@ -714,8 +714,8 @@ def test_credential_files_and_commands_are_refused_on_every_platform(
     repo, folders, monkeypatch, platform
 ):
     """Catches a credential path dropped, one blocked for the shell but not
-    the file tools, a file given a folder pattern, and a command rule
-    missing its `*`."""
+    the file tools, a file given a folder pattern, a command rule missing
+    its `*`, and Codex's sign-in file readable once named."""
     monkeypatch.setattr(sys, "platform", platform)
     home = (repo.tmp / "home").resolve()
     monkeypatch.setenv("HOME", str(home))
@@ -731,6 +731,12 @@ def test_credential_files_and_commands_are_refused_on_every_platform(
         assert str(home / name) in deny_read, name
         assert f"Read(/{home / name}/**)" in rules, name
     assert [r for r in rules if r.startswith("Bash(")] == COMMAND_RULES
+    auth = folders.codex.resolve() / "auth.json"
+    auth.parent.mkdir(parents=True, exist_ok=True)
+    auth.write_text("x\n")
+    named = claude.settings(repo.path, None, [], shared=[auth])
+    assert str(auth) in named["sandbox"]["filesystem"]["denyRead"]
+    assert f"Read(/{auth})" in named["permissions"]["deny"]
 
 
 def test_codexs_folder_is_blocked_both_ways_only_when_given(repo, folders):
