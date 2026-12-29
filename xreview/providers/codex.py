@@ -190,12 +190,21 @@ def version(folder: Path | None = None) -> str:
     """Return `codex --version` output, such as "codex-cli 0.160.1"."""
     if shutil.which("codex") is None:
         raise CallFailed("Codex CLI not found on PATH.")
-    result = subprocess.run(
-        ["codex", "--version"],
-        capture_output=True,
-        text=True,
-        env=environment(folder),
-    )
+    try:
+        result = subprocess.run(
+            ["codex", "--version"],
+            capture_output=True,
+            text=True,
+            env=environment(folder),
+            timeout=CHECK_SECONDS,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise CallFailed(
+            "`codex --version` failed: timed out after "
+            f"{CHECK_SECONDS} seconds"
+        ) from exc
+    except OSError as exc:
+        raise CallFailed(f"`codex --version` failed: {exc}") from exc
     if result.returncode != 0:
         raise CallFailed(f"`codex --version` failed: {result.stderr.strip()}")
     return result.stdout.strip()

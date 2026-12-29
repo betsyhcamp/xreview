@@ -131,6 +131,36 @@ def test_codex_never_gets_the_launching_claude_sessions_variables(
     assert {k: got.get(k) for k in KEPT} == KEPT
 
 
+@pytest.fixture(params=["broken", "hanging"])
+def unusable_codex(repo, monkeypatch, request) -> str:
+    """A codex on PATH whose interpreter is missing, or that never answers;
+    returns the expected error."""
+    folder = repo.tmp / "unusable-bin"
+    folder.mkdir()
+    shim = folder / "codex"
+    if request.param == "broken":
+        shim.write_text("#!/nonexistent/interpreter\n")
+        expected = "`codex --version` failed: .*No such file"
+    else:
+        shim.write_text("#!/bin/sh\nexec /bin/sleep 5\n")
+        monkeypatch.setattr(codex, "CHECK_SECONDS", 0.2)
+        expected = "`codex --version` failed: timed out after 0.2 seconds"
+    shim.chmod(0o755)
+    monkeypatch.setenv("PATH", str(folder))
+    return expected
+
+
+def test_an_unusable_codex_version_is_a_failed_call(unusable_codex):
+    """Catches a codex that can't start escaping as a traceback, or one that
+    hangs holding up the run."""
+    with pytest.raises(codex.CallFailed, match=unusable_codex):
+        codex.version()
+
+
+def test_an_unusable_codex_has_an_unknown_version(repo, unusable_codex):
+    assert codex.known_version(repo.tmp) == "version unknown"
+
+
 # --- Codex's folder (macOS) -------------------------------------------------
 
 DEFAULT = 'default_permissions="xreview-codex-reviewer"'
