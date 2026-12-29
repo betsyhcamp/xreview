@@ -2986,6 +2986,10 @@ def test_codex_folder_names_alike_at_the_start_still_differ():
     assert names[0] != names[1]
     for name in names:
         assert re.fullmatch(r"repo-with-spaces-x{31}-[0-9a-f]{8}", name), name
+    other = runner.codex_folder_name(
+        Path("/s/repo with spaces"), "x" * 60 + "-a"
+    )
+    assert other != names[0]
 
 
 def test_a_missing_codex_folder_is_made_again(repo):
@@ -3041,6 +3045,10 @@ def test_finalize_removes_codex_folder_best_effort(repo, case):
     assert review.run().returncode == 0
     (folder,) = folders(repo).iterdir()
     (folder / "scratch.txt").write_text("x\n")
+    neighbor = folders(repo) / "other-repo-feat-y-0123abcd" / "copy.txt"
+    if case == "plain":
+        neighbor.parent.mkdir()
+        neighbor.write_text("x\n")
     locked = folder / "locked"
     target = repo.tmp / "elsewhere"
     if case == "read-only subfolder":
@@ -3062,6 +3070,7 @@ def test_finalize_removes_codex_folder_best_effort(repo, case):
     if case == "plain":
         assert not folder.exists()
         assert str(folder) not in result.stderr
+        assert neighbor.exists()
     elif case == "read-only subfolder":
         assert not (folder / "scratch.txt").exists()
         assert (locked / "kept.txt").exists()
@@ -3117,6 +3126,7 @@ CONNECTED = (
 MISSING_REVIEWS = (
     "Codex's profile is missing rules xreview set: deny {reviews}."
 )
+FOLDER_ENV = ("TMPDIR", "TMPPREFIX", "UV_CACHE_DIR", "UV_NO_SYNC")
 
 
 def check_reason(case: str, repo, folder: Path) -> str | None:
@@ -3217,11 +3227,27 @@ def test_each_outcome_of_codexs_sandbox_checks(repo, case):
 
 
 def test_the_checks_run_once_per_command_at_its_first_codex_call(repo):
-    """Catches the checks run before every call, or skipped on a new
-    command."""
+    """Catches the checks run before every call, skipped on a new command,
+    or run without Codex's environment."""
+    from xreview.providers import claude
+
     review = folder_review(repo)
-    assert review.run().returncode == 0
+    leaked = (*claude.INHERITED, "CLAUDE_CODE_MESSAGING_TOKEN")
+    assert review.run(**{name: "leak" for name in leaked}).returncode == 0
     assert review.checks() == ["sandbox", "debug"]
+    (folder,) = folders(repo).iterdir()
+    side = [
+        json.loads(line) for line in review.side_log.read_text().splitlines()
+    ]
+    for call in [c for c in side if c["argv"][0] in ("sandbox", "debug")]:
+        env = call["env"]
+        assert [name for name in leaked if name in env] == []
+        assert {k: env.get(k) for k in FOLDER_ENV} == {
+            "TMPDIR": str(folder),
+            "TMPPREFIX": f"{folder}/zsh",
+            "UV_CACHE_DIR": f"{folder}/uv-cache",
+            "UV_NO_SYNC": "1",
+        }
     assert ask(review, "ask-codex", 1).returncode == 0
     assert review.checks() == ["sandbox", "debug"] * 2
 
