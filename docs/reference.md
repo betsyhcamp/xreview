@@ -4,9 +4,9 @@
 
 ```text
 .reviews/<name>/
-├── state.json              # review type, base or spec, test plan, branch, reviewed head, Codex session ID
+├── state.json              # review type, base or spec, test plan, branch, reviewed head, Codex session ID, whether Codex gets a folder
 ├── spec-reviewed.md        # a spec review's copy of the spec, saved at the start
-├── run-state.json          # the runner's steps, decisions and stops
+├── run-state.json          # the runner's steps, decisions and stops, and Codex's read-only offer or fallback
 ├── reviewer-prompt.md      # written by Session A
 ├── claude-handoff.md       # written by Session A
 ├── inbox/                  # your words, as Session A wrote them down
@@ -14,7 +14,6 @@
 ├── runs/NN-<step>/         # one per reviewer call: prompt.md, response.md, events.jsonl, stderr.txt
 ├── report.md               # the plan and each decision's latest options
 ├── decided-plan.md         # written when you finalize
-├── session-b-settings.json # written by status, for opening Session B at your desk
 └── transcript.md           # the append-only record of the whole review
 ```
 
@@ -40,6 +39,14 @@
 - **When it asks you.** When more than one plan fits, or when the work came from a spec, the project's process calls for a test plan, and none was found. Give the path, or say to continue without one.
 - **While the review runs,** Session A leaves the test plan alone, as it does tracked files. During `/xreview:code-implement`, it notes in the plan any gap a fix closes, owed check it settles or test it changes.
 - Spec reviews don't use a test plan.
+
+## Codex's folder (macOS)
+
+- **Where.** `~/Library/Caches/xreview-codex-reviewer/<repo>-<review>-<code>/`, with characters other than letters, digits, `.`, `_` and `-` replaced by `-`. It's made before each Codex call if missing, and removed once `finalize` writes the decided plan, so a review abandoned before then leaves its folder behind. `xreview` makes `xreview-codex-reviewer` private to you, and stops if it's a link, belongs to another user or is open to other users.
+- **What Codex gets.** Every call passes `-c default_permissions="xreview-codex-reviewer"`, the profile itself with network off, and `-c approval_policy="never"`, and sets `TMPDIR`, `TMPPREFIX` and `UV_CACHE_DIR` inside the folder, and `UV_NO_SYNC=1`. The runner puts a short block naming the folder first in Codex's first message. Each call also denies every other review's folder that exists when the call starts, so one made during the call stays readable until the next.
+- **The checks.** At the first Codex call of each `xreview` command, `codex sandbox` runs one command under the profile. It must write to the folder, and the operating system must refuse its write to the repo and its connection to a local port. `codex debug prompt-input` must show the profile once, with the profile's rules, apart from extra deny entries and extra read entries outside the paths it denies. Neither calls the model.
+- **When a check fails.** The run stops with exit 3 before Codex is called. Retrying after a fix gives Codex its folder. Retrying as is, or picking the review up again, finishes the review with Codex read-only and without its read limits, which the command's output and `xreview status` show.
+- **Read-only as before.** Reviews on Linux, and reviews prepared before 0.8.0.
 
 ## Commands
 

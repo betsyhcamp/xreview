@@ -29,7 +29,8 @@ def commands() -> set[str]:
 @pytest.mark.parametrize("doc", DOCS, ids=lambda p: p.name)
 def test_every_skill_and_command_a_doc_names_exists(doc):
     text = doc.read_text()
-    for skill in re.findall(r"/xreview[:-]([a-z-]+)", text):
+    # A folder such as ~/Library/Caches/xreview-codex-reviewer isn't a skill.
+    for skill in re.findall(r"(?<!\w)/xreview[:-]([a-z-]+)", text):
         assert (ROOT / "skills" / skill / "SKILL.md").is_file(), skill
     known = commands()
     for command in re.findall(r"`xreview ([a-z-]+)", text):

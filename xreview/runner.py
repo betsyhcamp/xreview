@@ -14,10 +14,12 @@ uncertain. A step that may have run is resent only with --retry-uncertain.
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import shutil
 import sys
 import time
 import uuid
@@ -55,11 +57,18 @@ RANKED_BY_BOTH = "the ranking you wrote before seeing the reviewer's"
 LATEST_PART_4 = "your latest Part 4 for these decisions"
 PLAN_PART_4 = "your Part 4 in the Step 5 plan"
 IN_PLAN = "Claude's own, in Part 4 of the plan above"
-# An absolute path in the handoff or the developer's words, which shares
-# that file or folder with Session B.
+# An absolute path named in text such as the handoff: in backticks, taken
+# whole, spaces included; otherwise ending at whitespace or a bracket.
+QUOTED_PATH = re.compile(r"`((?:~/|/)[^`\n]+)`")
 NAMED_PATH = re.compile(
     r"(?<![\w/.~])(~/[^\s`'\"<>()\[\]]+|/[^\s`'\"<>()\[\]]+)"
 )
+# After an unquoted path, a word that seems to continue its name past a
+# space: one holding a slash or a dot between letters or digits, such as
+# `draft.md` after `/x/plan`. A plain word such as "and", or another path,
+# doesn't. It covers longer names that don't exist; named_paths lists the
+# folder for those that do.
+RUNS_ON = re.compile(r"[ \t]+(?![/~])[^\s`'\"<>()\[\]]*(?:/|\w\.\w)")
 # An answer this long or shorter is printed for Session A to show word for
 # word; a longer one is left in its file.
 ANSWER_LIMIT = 2000
@@ -89,6 +98,38 @@ DECIDED_PLAN = "Decided Plan"
 # The repo's own instruction files that go to Session B, which loads no
 # CLAUDE.md itself, when they're tracked at the repo root.
 INSTRUCTION_FILES = ("CLAUDE.md", ".claude/CLAUDE.md", "AGENTS.md")
+# Codex's folders (macOS), one per review, live in ~/Library/Caches under a
+# private parent named like the profile. Not in the user temp folder, which
+# Codex can't read: tools such as git init fail on an unreadable parent.
+FOLDER_NAME_LIMIT = 48
+LINKED = (
+    "A link at {path} could redirect Codex's folder, so xreview didn't use it."
+)
+NOT_PRIVATE = (
+    "{path} belongs to another user or is open to other users, so xreview "
+    "didn't use it for Codex's folder."
+)
+NOT_MADE = "xreview couldn't make Codex's folder, {folder}: {error}"
+# When Codex's sandbox check fails: the stop that offers read-only, the
+# switch when a retry fails again, and its repeat after the command's last
+# line, so progress lines don't bury it.
+CHECK_STOP = (
+    "Codex wasn't called: its sandbox check failed. {reason}\n"
+    "Fix that and retry to give Codex its folder, or retry as is to finish "
+    "this review with Codex read-only. Read-only also drops the limits on "
+    "what Codex can read: it could then read this review's records, other "
+    "AI sessions' records and credential files, and only its prompt asks it "
+    "not to."
+)
+SWITCHED = (
+    "xreview: Codex's sandbox check failed again, so Codex is read-only for "
+    "the rest of this review, without the limits on what it can read. "
+    "{reason}"
+)
+SWITCHED_NOTICE = (
+    "Codex ran read-only for the rest of this review, without the limits on "
+    "what it can read, because its sandbox check failed: {reason}"
+)
 
 
 def crash(point: str) -> None:
@@ -145,6 +186,57 @@ def edits(plan: str) -> int:
 def join(*parts: str) -> str:
     """Parts one blank line apart, as cli.compose joins a message."""
     return "\n\n".join(part.rstrip("\n") for part in parts) + "\n"
+
+
+def named_paths(text: str) -> list[Path]:
+    """The absolute paths text names, ~ expanded, in order and without
+    repeats. An unquoted path is left out when its name seems to run on
+    past a space, or when its folder holds a longer name the text goes on
+    to spell: its prefix may name another file."""
+    quoted = list(QUOTED_PATH.finditer(text))
+    found = [(m.start(), m.group(1)) for m in quoted]
+    for match in NAMED_PATH.finditer(text):
+        if any(q.start() <= match.start() < q.end() for q in quoted):
+            continue
+        given = match.group(1)
+        path = given.rstrip(".,:;!?")
+        if path == given and RUNS_ON.match(text, match.end()):
+            continue
+        rest = text[match.start() + len(path) :].split("\n", 1)[0]
+        target = Path(os.path.expanduser(path))
+        try:
+            siblings = [entry.name for entry in target.parent.iterdir()]
+        except OSError:
+            siblings = []
+        if any(
+            name != target.name
+            and name.startswith(target.name)
+            and (target.name + rest).startswith(name)
+            for name in siblings
+        ):
+            continue
+        found.append((match.start(), path))
+    paths: list[Path] = []
+    for _, given in sorted(found):
+        path = Path(os.path.expanduser(given))
+        if len(path.parts) > 2 and path not in paths:
+            paths.append(path)
+    return paths
+
+
+def codex_folders() -> Path:
+    """The parent of every review's folder for Codex (macOS)."""
+    return Path.home().resolve() / "Library" / "Caches" / codex.PROFILE
+
+
+def codex_folder_name(repo: Path, review: str) -> str:
+    """The name of a review's folder for Codex: the repo's folder name and
+    the review's, safe in a shell and capped, then a code from the repo's
+    full path and the review's full name, so names alike at the start
+    don't collide."""
+    plain = re.sub(r"[^A-Za-z0-9._-]", "-", f"{repo.name}-{review}")
+    code = hashlib.sha256(f"{repo}\n{review}".encode()).hexdigest()[:8]
+    return f"{plain[:FOLDER_NAME_LIMIT]}-{code}"
 
 
 def test_plan_line(path: str | None) -> str:
@@ -262,6 +354,10 @@ class Runner:
         self.timeout = timeout  # --timeout, in minutes
         # Finishing a dropped operation: no new reviewer calls.
         self.offline = False
+        # Codex's sandbox checks run once per command; a switch to
+        # read-only during it is repeated at its end.
+        self.sandbox_checked = False
+        self.switched: str | None = None
         self.state = transcript.read_state(self.review)
         self.kind = cli.review_type(self.state)
         self.steps = STEP_TEMPLATES[self.kind]
@@ -297,28 +393,157 @@ class Runner:
             text = text.replace("{" + key + "}", value)
         return text.rstrip("\n")
 
-    def shared_paths(self) -> list[Path]:
-        """Paths Session B may read even where other agents' records are
-        blocked: a spec review's spec, a code review's test plan, the
-        absolute paths the handoff names, and those named in the developer's
-        words so far. Naming a file shares it."""
-        found: list[Path] = []
+    def sources(self) -> tuple[list[Path], list[str]]:
+        """The files a review names outright, a spec review's spec or a
+        code review's test plan, and the texts that may name more: the
+        handoff and the developer's words so far."""
+        given: list[Path] = []
         if self.kind == "spec":
-            found.append(Path(self.state["spec"]))
+            given.append(Path(self.state["spec"]))
         if self.state.get("test_plan"):
-            found.append(Path(self.state["test_plan"]))
+            given.append(Path(self.state["test_plan"]))
         texts = []
         handoff = self.review / "claude-handoff.md"
         if handoff.exists():
             texts.append(handoff.read_text(encoding="utf-8"))
         for words in sorted((self.review / "messages").glob("*-words.md")):
             texts.append(words.read_text(encoding="utf-8"))
+        return given, texts
+
+    def shared_paths(self) -> list[Path]:
+        """Paths Session B may read even where other agents' records are
+        blocked: the review's sources, files or folders. Naming a file
+        shares it."""
+        found, texts = self.sources()
         for text in texts:
-            for match in NAMED_PATH.findall(text):
-                path = Path(os.path.expanduser(match.rstrip(".,:;!?")))
-                if len(path.parts) > 2 and path.exists() and path not in found:
+            for path in named_paths(text):
+                if path.exists() and path not in found:
                     found.append(path)
         return found
+
+    def codex_named(self) -> list[Path]:
+        """The paths named in the review's sources and in Codex's prompt,
+        which Codex may read where they're files."""
+        found, texts = self.sources()
+        prompt = self.review / "reviewer-prompt.md"
+        if prompt.exists():
+            texts.append(prompt.read_text(encoding="utf-8"))
+        return found + [path for text in texts for path in named_paths(text)]
+
+    def kept_from_session_b(self) -> Path | None:
+        """The parent of every review's folder for Codex, which Session B
+        mustn't read or write, where the review gives Codex one."""
+        return codex_folders() if self.state.get("codex_folder") else None
+
+    def codex_folder(self) -> Path:
+        """This review's folder for Codex, built from the resolved home
+        folder and not resolved again, under a parent made private to the
+        user. A link at either, a parent another user owns or other users
+        can open, or an error checking them fails the check."""
+        parent = codex_folders()
+        folder = parent / codex_folder_name(Path.cwd(), self.name)
+        try:
+            if parent.is_symlink():
+                raise codex.SandboxProblem(
+                    LINKED.replace("{path}", str(parent))
+                )
+            parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            info = parent.lstat()
+            if info.st_uid != os.getuid() or info.st_mode & 0o077:
+                raise codex.SandboxProblem(
+                    NOT_PRIVATE.replace("{path}", str(parent))
+                )
+            if folder.is_symlink():
+                raise codex.SandboxProblem(
+                    LINKED.replace("{path}", str(folder))
+                )
+        except OSError as exc:
+            raise codex.SandboxProblem(
+                NOT_MADE.replace("{folder}", str(folder)).replace(
+                    "{error}", str(exc)
+                )
+            ) from exc
+        return folder
+
+    def codex_sandbox(self) -> codex.Sandbox | None:
+        """Codex's folder, made if missing, and its profile's rules for
+        one call, checked at the command's first Codex call; None for a
+        review whose Codex is read-only. A failed check stops the run, or,
+        when the pending operation already offered read-only, takes it."""
+        if not self.state.get("codex_folder") or self.st.get(
+            "codex_read_only"
+        ):
+            return None
+        try:
+            folder = self.codex_folder()
+            try:
+                folder.mkdir(parents=True, exist_ok=True)
+            except OSError as exc:
+                raise codex.SandboxProblem(
+                    NOT_MADE.replace("{folder}", str(folder)).replace(
+                        "{error}", str(exc)
+                    )
+                ) from exc
+            named = self.codex_named()
+            rules = codex.rules(folder, Path.cwd(), named)
+            sandbox = codex.Sandbox(folder, rules)
+            if not self.sandbox_checked:
+                codex.check(sandbox, Path.cwd())
+                self.sandbox_checked = True
+        except codex.SandboxProblem as exc:
+            self.check_failed(str(exc))
+            return None
+        if self.st["op"].pop("codex_read_only_offer", None):
+            self.save()
+        return sandbox
+
+    def check_failed(self, reason: str) -> None:
+        """Stop with exit 3 and record the offer on the pending operation,
+        so dropping the operation drops it. If it was already offered, the
+        retry is the user's go-ahead: Codex is read-only from now on."""
+        op = self.st["op"]
+        if op.pop("codex_read_only_offer", None):
+            self.st["codex_read_only"] = reason
+            if self.state["reviewer_session_id"]:
+                self.st["codex_switch_note_pending"] = True
+            self.switched = reason
+            self.save()
+            print(SWITCHED.replace("{reason}", reason), file=sys.stderr)
+            return
+        op["codex_read_only_offer"] = reason
+        self.save()
+        raise codex.CallFailed(CHECK_STOP.replace("{reason}", reason))
+
+    def switch_notice(self) -> None:
+        """Repeat a switch to read-only after the command's last line."""
+        if self.switched:
+            print(SWITCHED_NOTICE.replace("{reason}", self.switched))
+
+    def remove_codex_folder(self) -> None:
+        """Remove Codex's folder once the plan is decided, best-effort: a
+        link is left alone, and whatever stays is reported. A later Codex
+        call makes it again."""
+        if not self.state.get("codex_folder"):
+            return
+        try:
+            folder = self.codex_folder()
+        except codex.SandboxProblem as exc:
+            print(
+                f"xreview: Codex's folder wasn't removed: {exc}",
+                file=sys.stderr,
+            )
+            return
+        shutil.rmtree(folder, ignore_errors=True)
+        try:
+            left = folder.exists()
+        except OSError:
+            left = True
+        if left:
+            print(
+                "xreview: Some of Codex's folder couldn't be removed: "
+                f"{folder}",
+                file=sys.stderr,
+            )
 
     def test_plan_checks(self) -> list[str]:
         """The test-plan checks for a code review's first reviews; nothing
@@ -539,7 +764,11 @@ class Runner:
         self, key: str, message: str, sent: str, received: str, resend: bool
     ) -> Ready:
         """The step, saved as launched and ready to send."""
+        sandbox = self.codex_sandbox()
         expected = self.state["reviewer_session_id"]
+        lead, switch_note = self.codex_lead(sandbox, expected is None)
+        if lead:
+            message = join(lead, message)
         if resend:
             message = self.resent(message)
         number = transcript.attempt(self.review, sent)
@@ -553,6 +782,7 @@ class Runner:
             provider="codex",
             label=received,
             out=str((run_dir / "response.md").relative_to(self.review)),
+            switch_note=switch_note,
         )
         transcript.append(
             self.review,
@@ -573,6 +803,7 @@ class Runner:
                     expected,
                     self.recorder(rec),
                     self.timeout_minutes(),
+                    sandbox,
                 )
             except codex.CallFailed as exc:
                 self.fail(rec, run_dir, exc, codex.DISPLAY_NAME)
@@ -588,9 +819,28 @@ class Runner:
 
         return Ready(rec, launch, finish)
 
+    def codex_lead(
+        self, sandbox: codex.Sandbox | None, first: bool
+    ) -> tuple[str | None, bool]:
+        """The block that starts a Codex message, and whether it's the
+        switch note: the folder's rules in a folder review's first message;
+        after a switch to read-only, that Codex is read-only, in its first
+        message, or that it has switched, in each message until a reply to
+        one is accepted."""
+        if sandbox and first:
+            folder = str(sandbox.folder)
+            return self.template("runner/codex-folder", folder=folder), False
+        if self.st.get("codex_switch_note_pending"):
+            return self.template("runner/codex-read-only-switch"), True
+        if self.st.get("codex_read_only") and first:
+            return self.template("runner/codex-read-only"), False
+        return None, False
+
     def codex_accept(self, rec: dict, session: str, reply: str) -> str:
         run_dir = self.path(rec["run"])
         self.check_tree(rec, run_dir, codex.DISPLAY_NAME)
+        if rec.get("switch_note"):
+            self.st.pop("codex_switch_note_pending", None)
         if self.state["reviewer_session_id"] is None:
             self.state["reviewer_session_id"] = session
             transcript.write_state(self.review, self.state)
@@ -706,6 +956,7 @@ class Runner:
                     effort=runs["effort"],
                     choices=runs["choices"],
                     minutes=self.timeout_minutes(),
+                    codex_folder=self.kept_from_session_b(),
                 )
             except (claude.CallFailed, claude.CallUncertain) as exc:
                 self.fail(rec, run_dir, exc, claude.DISPLAY_NAME)
@@ -874,6 +1125,7 @@ class Runner:
                 runs["effort"],
                 runs["choices"],
                 self.timeout_minutes(),
+                self.kept_from_session_b(),
             )
         except (claude.CallFailed, claude.CallUncertain) as exc:
             rec["status"] = FAILED
@@ -1691,6 +1943,7 @@ class Runner:
         )
         self.st["held"] = None
         self.save()
+        self.remove_codex_folder()
         if self.kind == "spec":
             count = edits(plan)
             print(
@@ -1805,8 +2058,11 @@ def run(
     timeout: int | None = None,
 ) -> None:
     runner = Runner(name, retry, alone, model, effort, timeout)
-    with Lock(runner.review), awake(runner):
-        runner.run()
+    try:
+        with Lock(runner.review), awake(runner):
+            runner.run()
+    finally:
+        runner.switch_notice()
 
 
 def at_stop(
@@ -1818,5 +2074,8 @@ def at_stop(
     timeout: int | None = None,
 ) -> None:
     runner = Runner(name, retry, timeout=timeout)
-    with Lock(runner.review), awake(runner):
-        runner.at_stop(kind, given, numbers)
+    try:
+        with Lock(runner.review), awake(runner):
+            runner.at_stop(kind, given, numbers)
+    finally:
+        runner.switch_notice()

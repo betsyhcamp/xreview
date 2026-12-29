@@ -46,6 +46,11 @@ tasks:
     cmds:
       - uv run --isolated --python 3.10 pytest
 
+  check-codex:
+    desc: Check the real codex's sandbox against a stand-in model, with no model calls (macOS)
+    cmds:
+      - XREVIEW_REAL_CODEX=1 uv run pytest tests/test_real_codex.py
+
   validate:
     desc: Validate the plugin manifests and skill frontmatter
     cmds:

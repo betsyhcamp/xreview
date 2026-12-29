@@ -68,12 +68,14 @@ class Review:
         self.name = self.path.name
         (self.path / "claude-handoff.md").write_text("Handoff.\n")
         self.codex_log = repo.tmp / "codex-calls.jsonl"
+        self.side_log = repo.tmp / "codex-side.jsonl"
         self.claude_log = repo.tmp / "claude-calls.jsonl"
 
     def env(self, **extra: str) -> dict[str, str]:
         return {
             **self.repo.env,
             "FAKE_CODEX_LOG": str(self.codex_log),
+            "FAKE_CODEX_SIDE_LOG": str(self.side_log),
             "FAKE_CLAUDE_LOG": str(self.claude_log),
             "FAKE_CLAUDE_ANSWERS": json.dumps(ANSWERS["claude"]),
             "FAKE_CODEX_ANSWERS": json.dumps(ANSWERS["codex"]),
@@ -107,6 +109,16 @@ class Review:
         if not log.exists():
             return []
         return [json.loads(line) for line in log.read_text().splitlines()]
+
+    def checks(self) -> list[str]:
+        """The sandbox checks Codex ran, in order: "sandbox" for the
+        repo-write test, "debug" for the profile check."""
+        if not self.side_log.exists():
+            return []
+        calls = [
+            json.loads(line) for line in self.side_log.read_text().splitlines()
+        ]
+        return [c["argv"][0] for c in calls if c["argv"][0] != "--version"]
 
     def counts(self) -> tuple[int, int]:
         return len(self.calls("claude")), len(self.calls("codex"))
@@ -1763,6 +1775,61 @@ def test_the_test_plan_is_named_whole_and_shared_and_its_neighbors_arent(
         assert not readable(call, hidden)
 
 
+SCRATCH_FILES = (
+    "plan",
+    "plan draft.md",
+    "plan final draft.md",
+    "plan (v2).md",
+    "notes.md",
+    "more.md",
+    "third.md",
+    "mutate.py",
+    "sub/inside.txt",
+    "sub folder/inside.txt",
+)
+
+
+@pytest.mark.parametrize(
+    "named, seen, hidden",
+    [
+        ("`{d}/plan draft.md`", ["plan draft.md"], ["plan", "mutate.py"]),
+        ("{d}/plan draft.md", [], ["plan", "mutate.py"]),
+        ("{d}/plan final draft.md", [], ["plan", "mutate.py"]),
+        ("{d}/plan (v2).md", [], ["plan", "mutate.py"]),
+        (
+            "{d}/notes.md, then {d}/more.md. Read both and {d}/third.md and "
+            "reply.",
+            ["notes.md", "more.md", "third.md"],
+            ["mutate.py"],
+        ),
+        (
+            "{d}/sub\n`{d}/sub folder`",
+            ["sub/inside.txt", "sub folder/inside.txt"],
+            ["mutate.py"],
+        ),
+    ],
+    ids=["quoted", "unquoted", "words", "parenthesis", "prose", "folders"],
+)
+def test_a_named_path_is_shared_whole_and_never_its_prefix(
+    repo, named, seen, hidden
+):
+    """Catches a quoted path cut at a space, an unquoted path's prefix
+    shared, prose after a path rejecting it, and folders no longer
+    shared."""
+    folder = other_scratch_folder(repo)
+    for name in SCRATCH_FILES:
+        (folder / name).parent.mkdir(parents=True, exist_ok=True)
+        (folder / name).write_text("x\n")
+    review = Review(repo)
+    (review.path / "claude-handoff.md").write_text(
+        f"Read these:\n{named.format(d=folder)}\n"
+    )
+    assert review.run().returncode == 0
+    for call in review.calls("claude")[1:]:  # every Session B turn
+        assert [n for n in seen if not readable(call, folder / n)] == []
+        assert [n for n in hidden if readable(call, folder / n)] == []
+
+
 def test_a_file_named_in_your_words_is_shared_from_then_on(stopped):
     named = other_scratch(stopped, "notes.md")
     words = f"Ask about this: look at `{named}`, please."
@@ -2823,3 +2890,643 @@ def test_with_only_codexs_review_done_the_own_review_runs_alone(review):
         "Step 3 — Claude rebuttal — sent to Codex",
         "Step 4 — Codex response",
     ]
+
+
+# --- Codex's folder (macOS) -------------------------------------------------
+
+PROFILE_START = (
+    'permissions.xreview-codex-reviewer={extends=":read-only", filesystem={'
+)
+PROFILE_END = "}, network={enabled=false}}"
+RULE = re.compile(r'("(?:[^"\\]|\\.)*")=("read"|"write"|"deny")')
+
+
+def folder_review(
+    repo,
+    spec: Path | None = None,
+    plan: Path | None = None,
+    home: str = "home",
+):
+    """A review whose Codex gets a folder: the test's folder stands in for
+    macOS's user temp folder and holds the repo and the test's own home."""
+    (repo.tmp / home).mkdir(exist_ok=True)
+    repo.env = {
+        **repo.env,
+        "XREVIEW_TEST_USER_TEMP": str(repo.tmp.resolve()),
+        "HOME": str(repo.tmp / home),
+    }
+    return Review(repo, spec, plan)
+
+
+def folders(repo) -> Path:
+    """The parent of Codex's folders, in the folder review's home."""
+    home = Path(repo.env["HOME"]).resolve()
+    return home / "Library" / "Caches" / "xreview-codex-reviewer"
+
+
+def codex_rules(call: dict) -> dict[str, str]:
+    """A Codex call's profile rules by path, after checking A.1's frame."""
+    argv = call["argv"]
+    settings = [argv[i + 1] for i, arg in enumerate(argv) if arg == "-c"]
+    assert settings[0] == 'default_permissions="xreview-codex-reviewer"'
+    assert settings[2] == 'approval_policy="never"'
+    profile = settings[1]
+    assert profile.startswith(PROFILE_START), profile
+    assert profile.endswith(PROFILE_END), profile
+    body = profile[len(PROFILE_START) : -len(PROFILE_END)]
+    return {json.loads(k): json.loads(v) for k, v in RULE.findall(body)}
+
+
+def reads(call: dict) -> set[str]:
+    return {path for path, rule in codex_rules(call).items() if rule == "read"}
+
+
+def test_every_codex_call_in_a_folder_review_runs_in_its_folder(repo):
+    """Catches the profile or the folder's environment missing from a
+    resumed call, or a write rule on anything but the review's folder."""
+    review = folder_review(repo)
+    assert review.run().returncode == 0
+    (folder,) = folders(repo).iterdir()
+    start, resume = review.calls("codex")
+    assert start["argv"][:2] == ["exec", "-c"]
+    assert resume["argv"][:4] == ["exec", "resume", SESSION, "-c"]
+    for call in (start, resume):
+        rules = codex_rules(call)
+        assert [p for p, rule in rules.items() if rule == "write"] == [
+            str(folder)
+        ]
+        assert call["env"]["TMPDIR"] == str(folder)
+        assert Path(call["cwd"]) == repo.path
+
+
+def test_codex_may_read_the_files_each_source_names_so_far(repo):
+    """Catches a source left out of Codex's read rules, or the rules built
+    once instead of for each call."""
+    scratch = other_scratch_folder(repo)
+    named = {n: scratch / f"{n} file.md" for n in ("plan", "hand", "ask")}
+    named["prompt"] = scratch / "prompt.md"
+    prefix = scratch / "plan"
+    for path in [*named.values(), prefix, scratch / "plan final draft.md"]:
+        path.write_text("x\n")
+    review = folder_review(repo, plan=named["plan"])
+    (review.path / "claude-handoff.md").write_text(
+        f"Read `{named['hand']}` first.\nThen {prefix} final draft.md.\n"
+    )
+    repo.write_prompt(
+        review.path, f"{cli.simplification_block()}\n\nSee {named['prompt']}."
+    )
+    assert review.run().returncode == 0
+    words = f"Also look at `{named['ask']}`, please."
+    assert ask(review, "ask-codex", 1, words).returncode == 0
+    first, *_, last = review.calls("codex")
+    early = {str(named[n]) for n in ("plan", "hand", "prompt")}
+    assert early <= reads(first)
+    assert str(named["ask"]) not in reads(first)
+    assert early | {str(named["ask"])} <= reads(last)
+    assert str(prefix) not in reads(first) | reads(last)
+
+
+def test_a_spec_reviews_spec_is_reopened_for_codex(repo):
+    spec = write_spec(other_scratch_folder(repo))
+    review = folder_review(repo, spec)
+    assert review.run().returncode == 0
+    for call in review.calls("codex"):
+        assert str(spec) in reads(call)
+
+
+def test_codex_folder_names_alike_at_the_start_still_differ():
+    from xreview import runner
+
+    repo = Path("/r/repo with spaces")
+    names = [
+        runner.codex_folder_name(repo, "x" * 60 + end) for end in ("-a", "-b")
+    ]
+    assert names[0] != names[1]
+    for name in names:
+        assert re.fullmatch(r"repo-with-spaces-x{31}-[0-9a-f]{8}", name), name
+    other = runner.codex_folder_name(
+        Path("/s/repo with spaces"), "x" * 60 + "-a"
+    )
+    assert other != names[0]
+
+
+def test_a_missing_codex_folder_is_made_again(repo):
+    review = folder_review(repo)
+    assert review.run().returncode == 0
+    (folder,) = folders(repo).iterdir()
+    shutil.rmtree(folder)
+    assert ask(review, "ask-codex", 1).returncode == 0
+    assert folder.is_dir()
+    assert review.calls("codex")[-1]["env"]["TMPDIR"] == str(folder)
+
+
+def test_codexs_folder_works_in_a_home_folder_with_a_space(repo):
+    """Catches the folder's path unquoted in the probe or the profile."""
+    review = folder_review(repo, home="home with space")
+    result = review.run()
+    assert result.returncode == 0, result.stderr
+    (folder,) = folders(repo).iterdir()
+    assert " " in str(folder)
+    assert review.checks() == ["sandbox", "debug"]
+    for call in review.calls("codex"):
+        assert codex_rules(call)[str(folder)] == "write"
+        assert call["env"]["TMPDIR"] == str(folder)
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "parent link",
+        "folder link",
+        "open parent",
+        "unreadable parent",
+        "no temp",
+    ],
+)
+def test_a_link_or_no_temp_folder_stops_before_codex_is_called(repo, case):
+    """Catches a link at Codex's folder or its parent followed, an open or
+    unreadable parent used, and a run going on without the temp folder."""
+    from xreview import runner
+
+    review = folder_review(repo)
+    parent = folders(repo)
+    folder = parent / runner.codex_folder_name(
+        repo.path.resolve(), review.name
+    )
+    target = repo.tmp / "elsewhere"
+    target.mkdir()
+    env = {}
+    if case == "no temp":
+        env["XREVIEW_TEST_USER_TEMP"] = ""
+        reason = (
+            "xreview couldn't find your temp folder: getconf "
+            "DARWIN_USER_TEMP_DIR failed."
+        )
+    elif case == "open parent":
+        parent.mkdir(parents=True)
+        parent.chmod(0o755)
+        reason = (
+            f"{parent} belongs to another user or is open to other users, so "
+            "xreview didn't use it for Codex's folder."
+        )
+    elif case == "unreadable parent":
+        parent.mkdir(mode=0o700, parents=True)
+        parent.chmod(0)
+        reason = f"xreview couldn't make Codex's folder, {folder}: "
+    else:
+        link = parent if case == "parent link" else folder
+        link.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        link.symlink_to(target)
+        reason = (
+            f"A link at {link} could redirect Codex's folder, so xreview "
+            "didn't use it."
+        )
+    try:
+        result = review.run(**env)
+    finally:
+        if case == "unreadable parent":
+            parent.chmod(0o700)
+    assert result.returncode == 3
+    assert reason in result.stderr
+    assert review.calls("codex") == []
+    assert list(target.iterdir()) == []
+
+
+@pytest.mark.parametrize(
+    "case", ["plain", "read-only subfolder", "link", "unreadable parent"]
+)
+def test_finalize_removes_codex_folder_best_effort(repo, case):
+    """Catches the folder left behind, `finalize` failing on what it can't
+    remove or read, and a link at the folder followed."""
+    review = folder_review(repo)
+    assert review.run().returncode == 0
+    (folder,) = folders(repo).iterdir()
+    (folder / "scratch.txt").write_text("x\n")
+    neighbor = folders(repo) / "other-repo-feat-y-0123abcd" / "copy.txt"
+    if case == "plain":
+        neighbor.parent.mkdir()
+        neighbor.write_text("x\n")
+    locked = folder / "locked"
+    target = repo.tmp / "elsewhere"
+    if case == "read-only subfolder":
+        locked.mkdir()
+        (locked / "kept.txt").write_text("x\n")
+        locked.chmod(0o500)
+    if case == "link":
+        target.mkdir()
+        (target / "kept.txt").write_text("x\n")
+        shutil.rmtree(folder)
+        folder.symlink_to(target)
+    try:
+        if case == "unreadable parent":
+            folders(repo).chmod(0)
+        result = ask(review, "finalize", 1, "Take option 1.")
+    finally:
+        folders(repo).chmod(0o700)
+        if locked.is_dir():
+            locked.chmod(0o700)
+    assert result.returncode == 0, result.stderr
+    assert (review.path / "decided-plan.md").exists()
+    if case == "plain":
+        assert not folder.exists()
+        assert str(folder) not in result.stderr
+        assert neighbor.exists()
+    elif case == "read-only subfolder":
+        assert not (folder / "scratch.txt").exists()
+        assert (locked / "kept.txt").exists()
+        assert str(folder) in result.stderr
+    elif case == "unreadable parent":
+        assert "Traceback" not in result.stderr
+        assert "xreview: Codex's folder wasn't removed: " in result.stderr
+        assert (folder / "scratch.txt").exists()
+    else:
+        assert folder.is_symlink()
+        assert (target / "kept.txt").exists()
+        assert str(folder) in result.stderr
+
+
+def test_a_review_prepared_before_0_8_0_keeps_codex_read_only(repo):
+    review = folder_review(repo)
+    state = json.loads((review.path / "state.json").read_text())
+    del state["codex_folder"]
+    (review.path / "state.json").write_text(json.dumps(state))
+    assert review.run().returncode == 0
+    start, resume = review.calls("codex")
+    assert start["argv"][:3] == ["exec", "-s", "read-only"]
+    assert resume["argv"][3:5] == ["-c", 'sandbox_mode="read-only"']
+    assert not folders(repo).exists()
+    prompt = (review.path / "reviewer-prompt.md").read_text()
+    assert start["stdin"] == join(prompt, expected_testplan_checks(review))
+
+
+# --- Codex's sandbox checks -------------------------------------------------
+
+STOPPED = (
+    "Codex wasn't called: its sandbox check failed. {reason}\n"
+    "Fix that and retry to give Codex its folder, or retry as is to finish "
+    "this review with Codex read-only. Read-only also drops the limits on "
+    "what Codex can read: it could then read this review's records, other "
+    "AI sessions' records and credential files, and only its prompt asks it "
+    "not to."
+)
+SWITCHED = (
+    "xreview: Codex's sandbox check failed again, so Codex is read-only for "
+    "the rest of this review, without the limits on what it can read. "
+    "{reason}"
+)
+FINAL_NOTICE = (
+    "Codex ran read-only for the rest of this review, without the limits on "
+    "what it can read, because its sandbox check failed: {reason}"
+)
+FAKE_VERSION = "codex-cli 0.0.0-fake"
+REPO_WRITTEN = (
+    "A test command in Codex's sandbox could write to the repo, so a Codex "
+    "config file, such as this repo's .codex/config.toml, may add rules to "
+    "xreview's profile xreview-codex-reviewer."
+)
+CONNECTED = (
+    "A test command in Codex's sandbox could connect to a port on 127.0.0.1."
+)
+MISSING_REVIEWS = (
+    "Codex's profile is missing rules xreview set: deny {reviews}."
+)
+FOLDER_ENV = ("TMPDIR", "TMPPREFIX", "UV_CACHE_DIR", "UV_NO_SYNC")
+
+
+def check_reason(case: str, repo, folder: Path) -> str | None:
+    """A.6's reason for a fake case, filled by hand; None when it passes."""
+    reviews = repo.path.resolve() / ".reviews"
+    no_profile = (
+        "xreview couldn't find Codex's permission profile in the output "
+        f"of codex debug prompt-input ({FAKE_VERSION}), so a Codex update "
+        "may have changed it."
+    )
+    no_denial = (
+        "A test command in Codex's sandbox failed without the operating "
+        "system refusing it, so the check proved nothing: "
+    )
+    return {
+        "pass": None,
+        "extra_read_outside": None,
+        "repo_written": REPO_WRITTEN,
+        "folder_unwritten": (
+            "A test command in Codex's sandbox couldn't write to Codex's "
+            f"folder, {folder}, so the sandbox isn't working as xreview "
+            "expects."
+        ),
+        "connected": CONNECTED,
+        "no_denial": no_denial
+        + "/bin/sh: cannot create the file: Permission denied",
+        "sandbox failed": (
+            f"codex sandbox failed ({FAKE_VERSION}): error: unexpected "
+            "argument '-P' found"
+        ),
+        "extra_write": (
+            "Codex's profile allows writing to /Users, which xreview didn't "
+            "ask for, so a Codex config file may add rules to "
+            "xreview-codex-reviewer."
+        ),
+        "extra_read_inside": (
+            f"Codex's profile reopens {reviews}/inside, which xreview denies, "
+            "so a Codex config file may add rules to xreview-codex-reviewer."
+        ),
+        "missing_deny": MISSING_REVIEWS.replace("{reviews}", str(reviews)),
+        "two_profiles": (
+            "Codex's permission profile appears more than once in the output "
+            f"of codex debug prompt-input ({FAKE_VERSION}), so xreview can't "
+            "tell which one applies."
+        ),
+        "no_profile": no_profile,
+        "unknown_entry": no_profile,
+        "profile failed": (
+            f"codex debug prompt-input failed ({FAKE_VERSION}): Error: "
+            "unknown command 'prompt-input'"
+        ),
+    }[case]
+
+
+SANDBOX_CASES = (
+    "repo_written",
+    "folder_unwritten",
+    "connected",
+    "no_denial",
+    "sandbox failed",
+)
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "pass",
+        *SANDBOX_CASES,
+        "extra_write",
+        "extra_read_outside",
+        "extra_read_inside",
+        "missing_deny",
+        "two_profiles",
+        "no_profile",
+        "unknown_entry",
+        "profile failed",
+    ],
+)
+def test_each_outcome_of_codexs_sandbox_checks(repo, case):
+    """Catches a check outcome with the wrong verdict or reason, such as an
+    unparsed entry passing or a read outside the denied paths failing."""
+    from xreview import runner
+
+    review = folder_review(repo)
+    name = runner.codex_folder_name(repo.path.resolve(), review.name)
+    folder = folders(repo) / name
+    value = "failed" if case.endswith(" failed") else case
+    key = (
+        "FAKE_CODEX_SANDBOX" if case in SANDBOX_CASES else "FAKE_CODEX_PROFILE"
+    )
+    result = review.run(**{key: value})
+    reason = check_reason(case, repo, folder)
+    if reason is None:
+        assert result.returncode == 0, result.stderr
+        return
+    assert result.returncode == 3, result.stderr
+    assert result.stderr.endswith(
+        "xreview: " + STOPPED.replace("{reason}", reason) + "\n"
+    ), result.stderr
+
+
+def test_the_checks_run_once_per_command_at_its_first_codex_call(repo):
+    """Catches the checks run before every call, skipped on a new command,
+    or run without Codex's environment."""
+    from xreview.providers import claude
+
+    review = folder_review(repo)
+    leaked = (*claude.INHERITED, "CLAUDE_CODE_MESSAGING_TOKEN")
+    assert review.run(**{name: "leak" for name in leaked}).returncode == 0
+    assert review.checks() == ["sandbox", "debug"]
+    (folder,) = folders(repo).iterdir()
+    side = [
+        json.loads(line) for line in review.side_log.read_text().splitlines()
+    ]
+    for call in [c for c in side if c["argv"][0] in ("sandbox", "debug")]:
+        env = call["env"]
+        assert [name for name in leaked if name in env] == []
+        assert {k: env.get(k) for k in FOLDER_ENV} == {
+            "TMPDIR": str(folder),
+            "TMPPREFIX": f"{folder}/zsh",
+            "UV_CACHE_DIR": f"{folder}/uv-cache",
+            "UV_NO_SYNC": "1",
+        }
+    assert ask(review, "ask-codex", 1).returncode == 0
+    assert review.checks() == ["sandbox", "debug"] * 2
+
+
+def test_a_recovered_or_offline_codex_answer_runs_no_checks(repo):
+    review = folder_review(repo)
+    crashed = review.run(XREVIEW_TEST_CRASH="run:codex-response:after")
+    assert crashed.returncode != 0
+    before = review.checks()
+    assert review.run().returncode == 0
+    assert review.checks() == before
+    crashed = ask(
+        review, "ask-codex", 1, XREVIEW_TEST_CRASH="ask-codex-1:codex:after"
+    )
+    assert crashed.returncode != 0
+    before = review.checks()
+    result = ask(review, "ask-claude", 2)
+    assert result.returncode == 0, result.stderr
+    assert "Question 1 for Codex finished after all." in result.stderr
+    assert review.checks() == before
+
+
+def test_a_failed_check_stops_before_anything_is_sent_or_saved(repo):
+    """Catches a failed check recorded as a sent turn, or Session B's own
+    review started anyway."""
+    review = folder_review(repo)
+    result = review.run(FAKE_CODEX_SANDBOX="repo_written")
+    assert result.returncode == 3
+    assert result.stderr.count("xreview: Codex wasn't called") == 1
+    assert "xreview: xreview:" not in result.stderr
+    state = review.run_state()
+    assert state["op"]["codex_read_only_offer"] == REPO_WRITTEN
+    assert list(state["steps"]) == ["run:setup-check"]
+    assert state["steps"]["run:setup-check"]["status"] == "done"
+    assert review.calls("codex") == []
+    assert len(review.calls("claude")) == 1  # the setup check
+    runs = [p.name for p in (review.path / "runs").iterdir()]
+    assert len(runs) == 1 and "setup-check" in runs[0], runs
+    assert not any("Codex" in h or "FAILED" in h for h in review.headings())
+
+
+def test_a_retry_that_fails_again_finishes_with_codex_read_only(repo):
+    """Catches switching to read-only on a first failure, or a switch that
+    isn't reported or doesn't last."""
+    review = folder_review(repo)
+    assert review.run(FAKE_CODEX_PROFILE="extra_write").returncode == 3
+    result = review.run(FAKE_CODEX_PROFILE="missing_deny")
+    assert result.returncode == 0, result.stderr
+    reason = MISSING_REVIEWS.replace(
+        "{reviews}", str(repo.path.resolve() / ".reviews")
+    )
+    assert SWITCHED.replace("{reason}", reason) in result.stderr.splitlines()
+    assert result.stdout.splitlines()[-1] == FINAL_NOTICE.replace(
+        "{reason}", reason
+    )
+    state = review.run_state()
+    assert state["codex_read_only"] == reason
+    start, resume = review.calls("codex")
+    assert start["argv"][:3] == ["exec", "-s", "read-only"]
+    assert resume["argv"][3:5] == ["-c", 'sandbox_mode="read-only"']
+    checks = review.checks()
+    result = ask(review, "ask-codex", 1, FAKE_CODEX_PROFILE="missing_deny")
+    assert result.returncode == 0, result.stderr
+    assert review.calls("codex")[-1]["argv"][3:5] == [
+        "-c",
+        'sandbox_mode="read-only"',
+    ]
+    assert review.checks() == checks
+    assert "Codex ran read-only" not in result.stdout
+
+
+def test_a_retry_that_passes_keeps_the_folder_and_clears_the_offer(repo):
+    review = folder_review(repo)
+    assert review.run(FAKE_CODEX_SANDBOX="connected").returncode == 3
+    rebuttal_fails = json.dumps({"rebuttal": "startup_fail"})
+    result = review.run(FAKE_CLAUDE_CASES=rebuttal_fails)
+    assert result.returncode == 3
+    state = review.run_state()
+    assert "codex_read_only_offer" not in state["op"]
+    assert "codex_read_only" not in state
+    codex_rules(review.calls("codex")[0])  # under the profile
+    result = review.run(FAKE_CODEX_SANDBOX="connected")
+    assert result.returncode == 3
+    assert "Codex wasn't called" in result.stderr
+
+
+def test_an_offer_is_dropped_with_its_operation(repo):
+    review = folder_review(repo)
+    assert review.run().returncode == 0
+    failed = ask(review, "ask-codex", 1, FAKE_CODEX_SANDBOX="connected")
+    assert failed.returncode == 3
+    assert review.run_state()["op"]["codex_read_only_offer"] == CONNECTED
+    assert ask(review, "ask-claude", 2).returncode == 0
+    assert review.run_state()["op"] is None
+    again = ask(review, "ask-codex", 3, FAKE_CODEX_SANDBOX="connected")
+    assert again.returncode == 3
+    assert "Codex wasn't called" in again.stderr
+    assert "codex_read_only" not in review.run_state()
+
+
+@pytest.mark.parametrize(
+    "case", ["pass", "repo_written", "repo_written_failed", "repo_exists"]
+)
+def test_the_probe_removes_only_what_it_wrote(repo, case):
+    """Catches a probe file left behind, even by a failed check, and a repo
+    file the probe didn't create overwritten or removed."""
+    review = folder_review(repo)
+    planted = repo.path / ".xreview-check-planted"
+    planted.write_text("mine\n")
+    result = review.run(FAKE_CODEX_SANDBOX=case)
+    if case.startswith("repo_written"):
+        assert REPO_WRITTEN in result.stderr, result.stderr
+    left = {p.name: p.read_text() for p in repo.path.glob(".xreview-check-*")}
+    assert left.pop(planted.name) == "mine\n"
+    if case == "repo_exists":
+        assert list(left.values()) == ["someone else's\n"]
+    else:
+        assert left == {}
+    (folder,) = folders(repo).iterdir()
+    assert list(folder.glob(".xreview-check-*")) == []
+
+
+# --- Session B and Codex's folder -------------------------------------------
+
+
+@pytest.mark.parametrize("has_folder", [True, False], ids=["folder", "old"])
+def test_every_session_b_call_is_kept_out_of_codexs_folder(repo, has_folder):
+    """Catches the setup check or a turn missing the block on every review's
+    Codex folder, and the block added to a review whose Codex has none."""
+    review = folder_review(repo)
+    if not has_folder:
+        state = json.loads((review.path / "state.json").read_text())
+        del state["codex_folder"]
+        (review.path / "state.json").write_text(json.dumps(state))
+    assert review.run().returncode == 0
+    folder = str(folders(repo))
+    calls = review.calls("claude")
+    assert len(calls) >= 5  # the setup check, then every turn
+    for call in calls:
+        filesystem = call["settings"]["sandbox"]["filesystem"]
+        present = [
+            folder in filesystem["denyRead"],
+            folder in filesystem["denyWrite"],
+            f"Read(/{folder}/**)" in call["settings"]["permissions"]["deny"],
+        ]
+        assert present == [has_folder] * 3
+
+
+# --- what Codex is told about its folder ------------------------------------
+
+
+def runner_text(name: str, **fields: str) -> str:
+    """A runner block from its saved copy, with fields filled."""
+    text = (RELEASED / f"runner/{name}.md").read_text()
+    for key, value in fields.items():
+        text = text.replace("{" + key + "}", value)
+    return text
+
+
+@pytest.mark.parametrize("kind", ["code", "spec"])
+def test_codexs_first_message_starts_with_its_folders_rules(repo, kind):
+    """Catches the block after the prompt, the resend note after the
+    block, and the block on later messages."""
+    spec = write_spec(repo.tmp / "specs") if kind == "spec" else None
+    review = folder_review(repo, spec)
+    unfinished = {
+        "FAKE_CODEX_CASES": json.dumps({"codex-review": "incomplete"})
+    }
+    assert review.run(**unfinished).returncode == 4
+    assert review.run("--retry-uncertain").returncode == 0
+    (folder,) = folders(repo).iterdir()
+    block = runner_text("codex-folder", folder=str(folder))
+    prompt = (review.path / "reviewer-prompt.md").read_text()
+    checks = [expected_testplan_checks(review)] if kind == "code" else []
+    first, resent, *later = review.calls("codex")
+    assert first["stdin"] == join(block, prompt, *checks)
+    assert resent["stdin"] == join(resend_note(), block, prompt, *checks)
+    assert later
+    assert not any("Rules for every step:" in c["stdin"] for c in later)
+
+
+def test_codex_is_told_its_read_only_when_the_fallback_comes_first(repo):
+    review = folder_review(repo)
+    assert review.run(FAKE_CODEX_SANDBOX="connected").returncode == 3
+    assert review.run(FAKE_CODEX_SANDBOX="connected").returncode == 0
+    first, *later = review.calls("codex")
+    prompt = (review.path / "reviewer-prompt.md").read_text()
+    block = runner_text("codex-read-only")
+    assert first["stdin"] == join(
+        block, prompt, expected_testplan_checks(review)
+    )
+    assert first["argv"][:3] == ["exec", "-s", "read-only"]
+    assert not any(block.strip() in c["stdin"] for c in later)
+
+
+def test_codex_hears_of_a_later_switch_until_a_reply_is_accepted(repo):
+    """Catches the switch note dropped from a resend after a failed send,
+    or sent again after a read-only reply was accepted."""
+    review = folder_review(repo)
+    assert review.run().returncode == 0
+    words = "Is the retry safe?"
+    failing = {"FAKE_CODEX_SANDBOX": "connected"}
+    assert ask(review, "ask-codex", 1, words, **failing).returncode == 3
+    exits = {"FAKE_CODEX_CASES": json.dumps({"question-1": "exit"})}
+    result = ask(review, "ask-codex", 1, words, **failing, **exits)
+    assert result.returncode == 3, result.stderr
+    assert ask(review, "ask-codex", 1, words).returncode == 0
+    assert ask(review, "ask-codex", 2, "And now?").returncode == 0
+    state = json.loads((review.path / "state.json").read_text())
+    message = cli.compose(["shared/reviewer-question"], state, words)
+    note = runner_text("codex-read-only-switch")
+    switched, retried, later = review.calls("codex")[-3:]
+    assert switched["stdin"] == join(note, message)
+    assert retried["stdin"] == join(resend_note(), note, message)
+    assert note.strip() not in later["stdin"]
+    assert later["argv"][3:5] == ["-c", 'sandbox_mode="read-only"']

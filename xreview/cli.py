@@ -60,8 +60,20 @@ WORDS = {
 }
 TRACKED_CHANGED = "Tracked files changed during the call:"
 SPEC_CHANGED = "The spec has changed since the review started"
+# What the reviewer-prompt guides tell Codex of its access: read-only
+# unless the review gives it a folder, whose own rules the runner sends.
+READ_ONLY_ACCESS = (
+    "the reviewer has read-only access and should not modify any files; "
+)
 # Every placeholder a template can hold that only a review can fill.
-PLACEHOLDERS = {"base", "head", "spec", "branch", *WORDS["code"]}
+PLACEHOLDERS = {
+    "base",
+    "head",
+    "spec",
+    "branch",
+    "codex_access",
+    *WORDS["code"],
+}
 
 
 class CheckFailed(Exception):
@@ -113,6 +125,9 @@ def review_type(state: dict) -> str:
 def fill(text: str, state: dict) -> str:
     kind = review_type(state)
     found = dict(WORDS[kind])
+    found["codex_access"] = (
+        "" if state.get("codex_folder") else READ_ONLY_ACCESS
+    )
     if kind == "code":
         found.update(base=state["base"], head=state["reviewed_head"])
     else:
@@ -250,6 +265,16 @@ def prepare(
         )
 
 
+def gets_codex_folder() -> bool:
+    """Whether a new review gives Codex its own folder: on macOS, by
+    platform alone, so a temp-folder lookup that fails now can't make the
+    review read-only without the user's say."""
+    test = os.environ.get("XREVIEW_TEST_USER_TEMP")
+    if test is not None:
+        return bool(test)
+    return sys.platform == "darwin"
+
+
 def new_review(name: str) -> Path:
     exclude_reviews()
     review = REVIEWS / name
@@ -283,6 +308,8 @@ def prepare_code(
         "reviewed_head": head_sha,
         "test_plan": str(plan) if plan else None,
     }
+    if gets_codex_folder():
+        state["codex_folder"] = True
     transcript.create(
         review,
         reviewer,
@@ -347,6 +374,8 @@ def prepare_spec(spec: Path, name: str | None, reviewer: str) -> None:
         "branch": on,
         "reviewed_head": head_sha,
     }
+    if gets_codex_folder():
+        state["codex_folder"] = True
     transcript.create(
         review,
         reviewer,

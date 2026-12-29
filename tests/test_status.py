@@ -6,9 +6,15 @@ import json
 
 import pytest
 
-from test_runner import SESSION, Review, with_decisions
+from test_runner import (
+    CONNECTED,
+    MISSING_REVIEWS,
+    SESSION,
+    Review,
+    folder_review,
+    with_decisions,
+)
 
-from xreview.providers import claude
 
 SCREEN = 16  # lines: "about 15"
 
@@ -51,7 +57,9 @@ def test_while_a_step_runs_it_shows_the_step_and_the_reviewers_progress(
     assert not any("claude --resume" in line for line in lines)
 
 
-def test_at_a_stop_it_shows_decisions_refusals_and_how_to_open_each(repo):
+def test_at_a_stop_it_shows_decisions_and_refusals_and_no_commands(repo):
+    """Catches status still listing, or writing settings for, the commands
+    that opened a reviewer directly at a stop."""
     review = Review(repo)
     env = with_decisions(review)
     cases = {"FAKE_CODEX_CASE": "commands"}
@@ -68,22 +76,16 @@ def test_at_a_stop_it_shows_decisions_refusals_and_how_to_open_each(repo):
         "Permission refusals: Claude 2, Codex 3. Other failed commands: "
         "Claude 1, Codex 3." in lines
     )
-    settings = review.path / "session-b-settings.json"
-    session = review.run_state()["claude_session"]
-    assert lines[-2] == (
-        f"  CLAUDE_CODE_DISABLE_AUTO_MEMORY=1 claude --resume {session} "
-        f"--settings '{settings}' --tools {claude.TOOLS} --allowedTools "
-        f"{claude.ALLOWED_TOOLS} --permission-mode auto --strict-mcp-config "
-        "--setting-sources= --model fake-default-model"
-    )
     assert (
         "Session B runs on fake-default-model, the effort your Claude Code "
         "settings set." in lines
     )
-    assert lines[-1] == f"  codex resume {SESSION} -s read-only"
-    sandbox = json.loads(settings.read_text())["sandbox"]
-    assert sandbox["filesystem"]["denyWrite"] == [str(repo.path)]
-    assert sandbox["allowUnsandboxedCommands"] is False
+    # Both reviewers have a session, so the old commands would have shown.
+    assert review.run_state()["claude_started"]
+    state = json.loads((review.path / "state.json").read_text())
+    assert state["reviewer_session_id"] == SESSION
+    assert not any("resume" in line or "desk" in line for line in lines)
+    assert not (review.path / "session-b-settings.json").exists()
 
 
 def test_an_uncertain_step_says_what_to_say(repo):
@@ -227,3 +229,25 @@ def test_a_held_own_review_is_marked_while_codex_works(repo):
         for line in lines
     ), lines
     assert not any("held until" in line for line in status(review))
+
+
+def test_status_shows_a_waiting_offer_then_the_read_only_fallback(repo):
+    """Catches a waiting offer, or Codex left read-only, missing from
+    status."""
+    review = folder_review(repo)
+    assert review.run(FAKE_CODEX_SANDBOX="connected").returncode == 3
+    assert (
+        f"Codex's sandbox check failed: {CONNECTED} Retrying after a fix "
+        "gives Codex its folder; retrying as is finishes this review with "
+        "Codex read-only, without the limits on what it can read."
+    ) in status(review)
+    assert review.run(FAKE_CODEX_PROFILE="missing_deny").returncode == 0
+    reason = MISSING_REVIEWS.replace(
+        "{reviews}", str(repo.path.resolve() / ".reviews")
+    )
+    lines = status(review)
+    assert (
+        "Codex is read-only for the rest of this review, without the limits "
+        f"on what it can read: its sandbox check failed. {reason}"
+    ) in lines
+    assert not any("Retrying after a fix" in line for line in lines)

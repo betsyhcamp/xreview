@@ -3,17 +3,14 @@
 It shows each step being worked on and for how long, the working
 reviewers' tool counts and last few actions, the most recent finished
 steps with their times, anything uncertain or failed with what to say
-next, and permission refusals counted apart from ordinary failures. At
-a stop it adds the commands that open each reviewer directly, with the
-review's limits. Opening one mid-step is unsafe: Claude would take a
-second writer and process a message twice. Status reads the review
-without changing it, except to restart the stop's wake hold.
+next, and permission refusals counted apart from ordinary failures.
+Status reads the review without changing it, except to restart the
+stop's wake hold.
 """
 
 from __future__ import annotations
 
 import json
-import shlex
 import time
 from pathlib import Path
 
@@ -21,6 +18,16 @@ from . import cli, procs, runner, wake
 from .providers import claude, codex
 
 FINISHED_SHOWN = 5
+# Codex's sandbox check: read-only from a retry on, or an offer waiting.
+READ_ONLY = (
+    "Codex is read-only for the rest of this review, without the limits on "
+    "what it can read: its sandbox check failed. {reason}"
+)
+OFFERED = (
+    "Codex's sandbox check failed: {reason} Retrying after a fix gives Codex "
+    "its folder; retrying as is finishes this review with Codex read-only, "
+    "without the limits on what it can read."
+)
 
 
 def duration(seconds: float) -> str:
@@ -118,6 +125,11 @@ def lines_for(job: runner.Runner) -> list[str]:
                 )
     for label in st.get("dropped", [])[-2:]:
         lines.append(f"Dropped: {label}, with nothing resent.")
+    offer = (st["op"] or {}).get("codex_read_only_offer")
+    if st.get("codex_read_only"):
+        lines.append(READ_ONLY.replace("{reason}", st["codex_read_only"]))
+    elif offer:
+        lines.append(OFFERED.replace("{reason}", offer))
     if st.get("held"):
         lines.append(
             f"Held: a Decided Plan with {st['held']['groups']} groups, "
@@ -131,8 +143,6 @@ def lines_for(job: runner.Runner) -> list[str]:
     lines.append(
         refusals(review, [r for r in steps if r["key"] != "run:setup-check"])
     )
-    if not working and st["stopped"] and not st["op"]:
-        lines += reopen(job)
     return lines
 
 
@@ -157,51 +167,6 @@ def refusals(review: Path, steps: list[dict]) -> str:
         f"{totals['Codex'][0]}. Other failed commands: Claude "
         f"{totals['Claude'][1]}, Codex {totals['Codex'][1]}."
     )
-
-
-def reopen(job: runner.Runner) -> list[str]:
-    """The commands to open each reviewer at the desk, with the review's
-    limits: Session B's sandbox, tools and mode, and Codex read-only."""
-    commands = []
-    session = job.st.get("claude_session")
-    if job.st.get("claude_started") and session:
-        runs = job.session_b()
-        settings = Path.cwd() / job.review / "session-b-settings.json"
-        claude.write_settings(
-            settings,
-            claude.settings(
-                Path.cwd(),
-                session,
-                [],
-                job.review.resolve(),
-                job.shared_paths(),
-                runs["choices"],
-            ),
-        )
-        commands.append(
-            "  CLAUDE_CODE_DISABLE_AUTO_MEMORY=1 claude --resume "
-            f"{session} --settings {shlex.quote(str(settings))} --tools "
-            f"{claude.TOOLS} --allowedTools {claude.ALLOWED_TOOLS} "
-            "--permission-mode auto --strict-mcp-config --setting-sources="
-            + "".join(
-                f" {flag} {shlex.quote(value)}"
-                for flag, value in (
-                    ("--model", runs["model"] or runs["reported"]),
-                    ("--effort", runs["effort"]),
-                )
-                if value
-            )
-        )
-    thread = job.state.get("reviewer_session_id")
-    if thread:
-        commands.append(f"  codex resume {thread} -s read-only")
-    if not commands:
-        return []
-    return [
-        "To open a reviewer at your desk, only while the review is at a "
-        "stop (chats there aren't recorded in the review):",
-        *commands,
-    ]
 
 
 def status(name: str) -> None:

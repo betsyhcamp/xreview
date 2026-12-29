@@ -13,7 +13,7 @@
 - Tell the user in a few lines what happened, and give the path it printed.
 - If it printed an answer or a set of choices, show them word for word.
 - If it named a file whose text it didn't print, such as a report, a long answer or a Decided Plan, and you have a tool that sends a file to the user's device, such as SendUserFile, send that file as it is, without reading it. If it finished with the review waiting for the user and you have PushNotification, send a one-line push. These tools may need loading first. Without them, the path is enough.
-- If it exited 3, a call failed: show its message and offer one retry, run once the user has done what the message says.
+- If it exited 3, a call failed: show its message and offer one retry, run once the user has done what the message says. If you have PushNotification and haven't already sent a push for this stop, send a one-line push.
 - If it exited 4, a call is uncertain, because it may have run: show its message and tell the user that "retry" will send it again.
 - For any other failure, show its message and stop.
 

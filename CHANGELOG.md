@@ -5,6 +5,27 @@ All notable changes to this project will be documented in this file.
 The format is based on **Keep a Changelog** (https://keepachangelog.com/en/1.1.0/),
 and this project adheres to **Semantic Versioning** (https://semver.org/).
 
+## [0.8.0] - 2026-12-29
+
+### Added
+
+- **A folder Codex can write to, on macOS** — Codex runs under a permission profile, `xreview-codex-reviewer`, that lets it write only to its own folder for the review, in `~/Library/Caches/xreview-codex-reviewer/`. It can now run the tests and the riskiest wrong versions of the code itself, in a copy of the commit, instead of labeling them not run. The repo stays read-only, and Codex's shell has no network access.
+- **Codex's sandbox checks** — At the first Codex call of each `xreview` command, `xreview` checks, with no model call, that Codex's sandbox refuses a write to the repo and that no config file has added write rules to its profile or reopened a path it denies. If either fails, the run stops with exit 3: retrying after a fix gives Codex its folder, and retrying as is finishes the review with Codex read-only and without its read limits, which `xreview` reports.
+- **`task check-codex`** — Checks the real `codex` against a stand-in model, with no credits, for use after a Codex update.
+
+### Changed
+
+- **What Codex can read, on macOS** — Codex can't read `.reviews/`, other reviews' Codex folders, Claude Code's records, Codex's other sessions, your temp folder, or common credential files, unless the handoff, your messages or Codex's prompt name a file.
+- **Session B and credential files** — Session B can't read or write Codex's folders, blocks more credential files for both its shell commands and its file tools, and refuses the usual Keychain and `gh` token commands.
+- **Codex's environment** — It no longer includes the variables of the Claude session that started the review.
+- **Paths with spaces** — A path in backticks is shared whole, spaces included, and an unquoted path followed by a space and more of a path isn't shared, so a file whose name merely starts the same is no longer shared by mistake.
+- **A push when a call fails** — With PushNotification, Session A sends one push when a command stops with exit 3.
+- **Read-only Codex where it was** — Reviews prepared before 0.8.0, and every review on Linux, run Codex read-only as before.
+
+### Removed
+
+- **Opening a reviewer at your desk** — `xreview status` no longer lists commands that open Session B or Codex directly at a stop.
+
 ## [0.7.0] - 2026-12-25
 
 ### Added
@@ -117,3 +138,4 @@ Guidelines:
 [0.5.0]: https://github.com/betsyhcamp/xreview/releases/tag/v0.5.0
 [0.6.0]: https://github.com/betsyhcamp/xreview/releases/tag/v0.6.0
 [0.7.0]: https://github.com/betsyhcamp/xreview/releases/tag/v0.7.0
+[0.8.0]: https://github.com/betsyhcamp/xreview/releases/tag/v0.8.0

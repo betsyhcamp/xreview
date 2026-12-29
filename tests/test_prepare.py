@@ -838,6 +838,11 @@ def test_unknown_review_is_refused(repo, name):
 # --- prompt -----------------------------------------------------------------
 
 
+READ_ONLY_CLAUSE = (
+    "the reviewer has read-only access and should not modify any files; "
+)
+
+
 def test_fills_base_and_head(repo):
     review = repo.prepare()
     result = repo.xreview(
@@ -847,6 +852,7 @@ def test_fills_base_and_head(repo):
     guide = ROOT / "templates/code/reviewer-prompt-guide.md"
     expected = guide.read_text().replace("{base}", repo.base)
     expected = expected.replace("{head}", repo.head).rstrip("\n") + "\n"
+    expected = expected.replace("{codex_access}", READ_ONLY_CLAUSE)
     assert result.stdout == expected
 
 
@@ -1007,3 +1013,57 @@ def test_reports_when_no_python_is_found(repo):
     result = run_with(repo, {"python3": TOO_OLD})
     assert result.returncode == 1
     assert "needs Python 3.10 or later" in result.stderr
+
+
+@pytest.mark.parametrize("temp", [True, False], ids=["macos", "linux"])
+@pytest.mark.parametrize("kind", ["code", "spec"])
+def test_prepare_records_whether_codex_gets_a_folder(repo, kind, temp):
+    """Catches a folder recorded on Linux, or none on macOS."""
+    spec = repo.tmp / "spec.md"
+    spec.write_text("# Spec\n")
+    given = [repo.base] if kind == "code" else ["--spec", str(spec)]
+    result = repo.xreview(
+        "prepare", *given, XREVIEW_TEST_USER_TEMP=str(repo.tmp) if temp else ""
+    )
+    assert result.returncode == 0, result.stderr
+    (review,) = (repo.path / ".reviews").glob("*")
+    state = json.loads((review / "state.json").read_text())
+    assert state.get("codex_folder", "absent") == (True if temp else "absent")
+
+
+@pytest.mark.parametrize(
+    "platform, gets", [("darwin", True), ("linux", False)]
+)
+def test_only_macos_gives_codex_a_folder(monkeypatch, platform, gets):
+    monkeypatch.setattr(sys, "platform", platform)
+    assert cli.gets_codex_folder() is gets
+
+
+@pytest.mark.parametrize("temp", [True, False], ids=["folder", "no folder"])
+@pytest.mark.parametrize("kind", ["code", "spec"])
+def test_the_guides_say_read_only_only_without_a_folder(repo, kind, temp):
+    """Catches the read-only clause kept for a Codex with a folder, or
+    dropped for one without."""
+    env = {"XREVIEW_TEST_USER_TEMP": str(repo.tmp) if temp else ""}
+    spec = repo.tmp / "spec.md"
+    spec.write_text("# Spec\n")
+    given = [repo.base] if kind == "code" else ["--spec", str(spec)]
+    assert repo.xreview("prepare", *given, **env).returncode == 0
+    (review,) = (repo.path / ".reviews").glob("*")
+    result = repo.xreview(
+        "prompt", review.name, "--template", f"{kind}/reviewer-prompt-guide"
+    )
+    assert result.returncode == 0, result.stderr
+    clause = "" if temp else READ_ONLY_CLAUSE
+    if kind == "code":
+        expected = (
+            f"`git diff {repo.base}..{repo.head}`; {clause}the reviewer "
+            "should not read anything under `.reviews/`"
+        )
+    else:
+        expected = (
+            f"Also state in the prompt: {clause}the reviewer should not read"
+            "\nanything under\n`.reviews/`"
+        )
+    assert expected in result.stdout
+    assert "{codex_access}" not in result.stdout
