@@ -493,8 +493,7 @@ class Runner:
         except codex.SandboxProblem as exc:
             self.check_failed(str(exc))
             return None
-        op = self.st["op"]
-        if op and op.pop("codex_read_only_offer", None):
+        if self.st["op"].pop("codex_read_only_offer", None):
             self.save()
         return sandbox
 
@@ -503,7 +502,7 @@ class Runner:
         so dropping the operation drops it. If it was already offered, the
         retry is the user's go-ahead: Codex is read-only from now on."""
         op = self.st["op"]
-        if op and op.pop("codex_read_only_offer", None):
+        if op.pop("codex_read_only_offer", None):
             self.st["codex_read_only"] = reason
             if self.state["reviewer_session_id"]:
                 self.st["codex_switch_note_pending"] = True
@@ -511,9 +510,8 @@ class Runner:
             self.save()
             print(SWITCHED.replace("{reason}", reason), file=sys.stderr)
             return
-        if op:
-            op["codex_read_only_offer"] = reason
-            self.save()
+        op["codex_read_only_offer"] = reason
+        self.save()
         raise codex.CallFailed(CHECK_STOP.replace("{reason}", reason))
 
     def switch_notice(self) -> None:
