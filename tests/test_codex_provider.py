@@ -287,6 +287,18 @@ def test_the_profile_denies_records_and_credentials_and_reopens_the_rest(
     assert codex.rules(folder, repo.path, [])[str(folder)] == "deny"
 
 
+def test_a_temp_folder_lost_between_lookups_stops_the_call(
+    repo, places, monkeypatch
+):
+    """Catches the user temp folder's deny dropped when a second lookup
+    fails, leaving Session B's scratch folders readable."""
+    found = iter([[str(places["XREVIEW_TEST_USER_TEMP"])], []])
+    monkeypatch.setattr(claude, "user_temp", lambda: next(found))
+    folder = Path(claude.user_temp()[0]) / "xreview-codex-reviewer" / "r"
+    with pytest.raises(codex.SandboxProblem, match="find your temp folder"):
+        codex.rules(folder, repo.path, [])
+
+
 def test_git_folders_outside_a_linked_worktree_are_reopened(repo, places):
     worktree = places["XREVIEW_TEST_USER_TEMP"] / "worktree"
     repo.git("worktree", "add", "-q", str(worktree), "-b", "side")

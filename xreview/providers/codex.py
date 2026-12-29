@@ -73,6 +73,10 @@ TWO_PROFILES = (
     "codex debug prompt-input ({version}), so xreview can't tell which one "
     "applies."
 )
+NO_TEMP = (
+    "xreview couldn't find your temp folder: getconf DARWIN_USER_TEMP_DIR "
+    "failed."
+)
 CHECK_SECONDS = 60
 # Codex resolves two entries for one path as deny over write over read, and
 # TOML allows one key per path, so the profile keeps the highest.
@@ -114,8 +118,12 @@ class Sandbox:
 def denied(repo: Path) -> list[Path]:
     """What Codex's shell mustn't read, resolved: this review's records,
     other agents' records, the rest of the user temp folder, where Session
-    B works, and credential files."""
+    B works, and credential files. Without the user temp folder it raises
+    SandboxProblem rather than leave it readable."""
     home = claude.codex_home()
+    temp = claude.user_temp()
+    if not temp:
+        raise SandboxProblem(NO_TEMP)
     found = [
         repo / ".reviews",
         claude.config_dir(),
@@ -123,7 +131,7 @@ def denied(repo: Path) -> list[Path]:
         home / "sessions",
         home / "archived_sessions",
         home / "history.jsonl",
-        *(Path(p) for p in claude.user_temp()),
+        *(Path(p) for p in temp),
         *(Path.home() / name for name in claude.CREDENTIAL_FILES),
         *(Path.home() / name for name in claude.CREDENTIAL_FOLDERS),
         home / "auth.json",

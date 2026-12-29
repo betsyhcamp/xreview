@@ -104,10 +104,6 @@ FOLDER_NAME_LIMIT = 48
 LINKED = (
     "A link at {path} could redirect Codex's folder, so xreview didn't use it."
 )
-NO_TEMP = (
-    "xreview couldn't find your temp folder: getconf DARWIN_USER_TEMP_DIR "
-    "failed."
-)
 NOT_MADE = "xreview couldn't make Codex's folder, {folder}: {error}"
 # When Codex's sandbox check fails: the stop that offers read-only, the
 # switch when a retry fails again, and its repeat after the command's last
@@ -445,7 +441,7 @@ class Runner:
         no temp folder, fails the check."""
         temp = claude.user_temp()
         if not temp:
-            raise codex.SandboxProblem(NO_TEMP)
+            raise codex.SandboxProblem(codex.NO_TEMP)
         folder = self.codex_folder_in(temp[0])
         for path in (folder.parent, folder):
             if path.is_symlink():
