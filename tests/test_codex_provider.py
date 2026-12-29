@@ -258,11 +258,10 @@ def denied_by_a1(repo, places) -> list[Path]:
 
 
 def test_the_profile_denies_records_and_credentials_and_reopens_the_rest(
-    repo, places
+    repo, places, monkeypatch
 ):
-    """Catches the write rule on the parent, a deny rule dropped, the repo
-    or a named file not reopened, and a named folder or denied file
-    reopened."""
+    """Catches a rule dropped, added or misplaced, such as a named folder
+    reopened, and a write rule beating a deny for the same path."""
     scratch = (
         places["CLAUDE_CODE_TMPDIR"] / f"claude-{os.getuid()}" / "-p" / "s"
     )
@@ -284,6 +283,8 @@ def test_the_profile_denies_records_and_credentials_and_reopens_the_rest(
         str(named): "read",
     }
     assert rules == expected
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(folder))
+    assert codex.rules(folder, repo.path, [])[str(folder)] == "deny"
 
 
 def test_git_folders_outside_a_linked_worktree_are_reopened(repo, places):

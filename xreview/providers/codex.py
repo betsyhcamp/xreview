@@ -74,6 +74,9 @@ TWO_PROFILES = (
     "applies."
 )
 CHECK_SECONDS = 60
+# Codex resolves two entries for one path as deny over write over read, and
+# TOML allows one key per path, so the profile keeps the highest.
+PRECEDENCE = {"read": 0, "write": 1, "deny": 2}
 # The probe's own output marks each action and its exit code, since the
 # operating system's refusal goes to that action's stderr.
 SECTION = re.compile(r"^@@(folder|repo|connect)\n(.*?)^@@ (\d+)$", re.M | re.S)
@@ -131,21 +134,21 @@ def denied(repo: Path) -> list[Path]:
 def rules(folder: Path, repo: Path, named: list[Path]) -> dict[str, str]:
     """The profile's rules: write the folder, deny denied(repo), and
     read the repo and its Git folders where a deny covers them, and each
-    named file, unless it's denied itself. Folders aren't reopened. The
-    first rule for a path wins, since TOML refuses a repeated key."""
+    named file. Folders aren't reopened. Two rules for one path keep the
+    one with the higher PRECEDENCE."""
     deny = denied(repo)
     places = [repo.resolve(), *claude.git_folders(repo)]
     read = [p for p in places if any(p.is_relative_to(d) for d in deny)]
-    read += [
-        path.resolve()
-        for path in named
-        if path.is_file() and path.resolve() not in deny
-    ]
-    found = {str(folder): "write"}
-    for path in deny:
-        found.setdefault(str(path), "deny")
-    for path in read:
-        found.setdefault(str(path), "read")
+    read += [path.resolve() for path in named if path.is_file()]
+    found: dict[str, str] = {}
+    for path, access in [
+        (folder, "write"),
+        *((p, "deny") for p in deny),
+        *((p, "read") for p in read),
+    ]:
+        key = str(path)
+        if key not in found or PRECEDENCE[access] > PRECEDENCE[found[key]]:
+            found[key] = access
     return found
 
 
