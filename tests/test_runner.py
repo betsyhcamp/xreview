@@ -3034,11 +3034,18 @@ def test_codexs_folder_works_in_a_home_folder_with_a_space(repo):
 
 
 @pytest.mark.parametrize(
-    "case", ["parent link", "folder link", "open parent", "no temp"]
+    "case",
+    [
+        "parent link",
+        "folder link",
+        "open parent",
+        "unreadable parent",
+        "no temp",
+    ],
 )
 def test_a_link_or_no_temp_folder_stops_before_codex_is_called(repo, case):
-    """Catches a link at Codex's folder or its parent followed, an open
-    parent used, and a run going on without the user temp folder."""
+    """Catches a link at Codex's folder or its parent followed, an open or
+    unreadable parent used, and a run going on without the temp folder."""
     from xreview import runner
 
     review = folder_review(repo)
@@ -3062,6 +3069,10 @@ def test_a_link_or_no_temp_folder_stops_before_codex_is_called(repo, case):
             f"{parent} belongs to another user or is open to other users, so "
             "xreview didn't use it for Codex's folder."
         )
+    elif case == "unreadable parent":
+        parent.mkdir(mode=0o700, parents=True)
+        parent.chmod(0)
+        reason = f"xreview couldn't make Codex's folder, {folder}: "
     else:
         link = parent if case == "parent link" else folder
         link.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -3070,17 +3081,23 @@ def test_a_link_or_no_temp_folder_stops_before_codex_is_called(repo, case):
             f"A link at {link} could redirect Codex's folder, so xreview "
             "didn't use it."
         )
-    result = review.run(**env)
+    try:
+        result = review.run(**env)
+    finally:
+        if case == "unreadable parent":
+            parent.chmod(0o700)
     assert result.returncode == 3
     assert reason in result.stderr
     assert review.calls("codex") == []
     assert list(target.iterdir()) == []
 
 
-@pytest.mark.parametrize("case", ["plain", "read-only subfolder", "link"])
+@pytest.mark.parametrize(
+    "case", ["plain", "read-only subfolder", "link", "unreadable parent"]
+)
 def test_finalize_removes_codex_folder_best_effort(repo, case):
     """Catches the folder left behind, `finalize` failing on what it can't
-    remove, and a link at the folder followed."""
+    remove or read, and a link at the folder followed."""
     review = folder_review(repo)
     assert review.run().returncode == 0
     (folder,) = folders(repo).iterdir()
@@ -3101,8 +3118,11 @@ def test_finalize_removes_codex_folder_best_effort(repo, case):
         shutil.rmtree(folder)
         folder.symlink_to(target)
     try:
+        if case == "unreadable parent":
+            folders(repo).chmod(0)
         result = ask(review, "finalize", 1, "Take option 1.")
     finally:
+        folders(repo).chmod(0o700)
         if locked.is_dir():
             locked.chmod(0o700)
     assert result.returncode == 0, result.stderr
@@ -3115,6 +3135,10 @@ def test_finalize_removes_codex_folder_best_effort(repo, case):
         assert not (folder / "scratch.txt").exists()
         assert (locked / "kept.txt").exists()
         assert str(folder) in result.stderr
+    elif case == "unreadable parent":
+        assert "Traceback" not in result.stderr
+        assert "xreview: Codex's folder wasn't removed: " in result.stderr
+        assert (folder / "scratch.txt").exists()
     else:
         assert folder.is_symlink()
         assert (target / "kept.txt").exists()

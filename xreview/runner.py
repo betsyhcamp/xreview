@@ -438,20 +438,31 @@ class Runner:
     def codex_folder(self) -> Path:
         """This review's folder for Codex, built from the resolved home
         folder and not resolved again, under a parent made private to the
-        user. A link at either, or a parent another user owns or other users
-        can open, fails the check."""
+        user. A link at either, a parent another user owns or other users
+        can open, or an error checking them fails the check."""
         parent = codex_folders()
         folder = parent / codex_folder_name(Path.cwd(), self.name)
-        if parent.is_symlink():
-            raise codex.SandboxProblem(LINKED.replace("{path}", str(parent)))
-        parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        info = parent.lstat()
-        if info.st_uid != os.getuid() or info.st_mode & 0o077:
+        try:
+            if parent.is_symlink():
+                raise codex.SandboxProblem(
+                    LINKED.replace("{path}", str(parent))
+                )
+            parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            info = parent.lstat()
+            if info.st_uid != os.getuid() or info.st_mode & 0o077:
+                raise codex.SandboxProblem(
+                    NOT_PRIVATE.replace("{path}", str(parent))
+                )
+            if folder.is_symlink():
+                raise codex.SandboxProblem(
+                    LINKED.replace("{path}", str(folder))
+                )
+        except OSError as exc:
             raise codex.SandboxProblem(
-                NOT_PRIVATE.replace("{path}", str(parent))
-            )
-        if folder.is_symlink():
-            raise codex.SandboxProblem(LINKED.replace("{path}", str(folder)))
+                NOT_MADE.replace("{folder}", str(folder)).replace(
+                    "{error}", str(exc)
+                )
+            ) from exc
         return folder
 
     def codex_sandbox(self) -> codex.Sandbox | None:
@@ -525,7 +536,11 @@ class Runner:
             )
             return
         shutil.rmtree(folder, ignore_errors=True)
-        if folder.exists():
+        try:
+            left = folder.exists()
+        except OSError:
+            left = True
+        if left:
             print(
                 "xreview: Some of Codex's folder couldn't be removed: "
                 f"{folder}",
