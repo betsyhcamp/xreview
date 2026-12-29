@@ -63,9 +63,11 @@ QUOTED_PATH = re.compile(r"`((?:~/|/)[^`\n]+)`")
 NAMED_PATH = re.compile(
     r"(?<![\w/.~])(~/[^\s`'\"<>()\[\]]+|/[^\s`'\"<>()\[\]]+)"
 )
-# After an unquoted path, a word that continues its name past a space: one
-# holding a slash or a dot between letters or digits, such as `draft.md`
-# after `/x/plan`. A plain word such as "and", or another path, doesn't.
+# After an unquoted path, a word that seems to continue its name past a
+# space: one holding a slash or a dot between letters or digits, such as
+# `draft.md` after `/x/plan`. A plain word such as "and", or another path,
+# doesn't. It covers longer names that don't exist; named_paths lists the
+# folder for those that do.
 RUNS_ON = re.compile(r"[ \t]+(?![/~])[^\s`'\"<>()\[\]]*(?:/|\w\.\w)")
 # An answer this long or shorter is printed for Session A to show word for
 # word; a longer one is left in its file.
@@ -187,8 +189,9 @@ def join(*parts: str) -> str:
 
 def named_paths(text: str) -> list[Path]:
     """The absolute paths text names, ~ expanded, in order and without
-    repeats. An unquoted path whose name runs on past a space is left out:
-    it's unclear where it ends, and its prefix may name another file."""
+    repeats. An unquoted path is left out when its name seems to run on
+    past a space, or when its folder holds a longer name the text goes on
+    to spell: its prefix may name another file."""
     quoted = list(QUOTED_PATH.finditer(text))
     found = [(m.start(), m.group(1)) for m in quoted]
     for match in NAMED_PATH.finditer(text):
@@ -197,6 +200,19 @@ def named_paths(text: str) -> list[Path]:
         given = match.group(1)
         path = given.rstrip(".,:;!?")
         if path == given and RUNS_ON.match(text, match.end()):
+            continue
+        rest = text[match.start() + len(path) :].split("\n", 1)[0]
+        target = Path(os.path.expanduser(path))
+        try:
+            siblings = [entry.name for entry in target.parent.iterdir()]
+        except OSError:
+            siblings = []
+        if any(
+            name != target.name
+            and name.startswith(target.name)
+            and (target.name + rest).startswith(name)
+            for name in siblings
+        ):
             continue
         found.append((match.start(), path))
     paths: list[Path] = []

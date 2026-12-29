@@ -1778,6 +1778,8 @@ def test_the_test_plan_is_named_whole_and_shared_and_its_neighbors_arent(
 SCRATCH_FILES = (
     "plan",
     "plan draft.md",
+    "plan final draft.md",
+    "plan (v2).md",
     "notes.md",
     "more.md",
     "third.md",
@@ -1792,6 +1794,8 @@ SCRATCH_FILES = (
     [
         ("`{d}/plan draft.md`", ["plan draft.md"], ["plan", "mutate.py"]),
         ("{d}/plan draft.md", [], ["plan", "mutate.py"]),
+        ("{d}/plan final draft.md", [], ["plan", "mutate.py"]),
+        ("{d}/plan (v2).md", [], ["plan", "mutate.py"]),
         (
             "{d}/notes.md, then {d}/more.md. Read both and {d}/third.md and "
             "reply.",
@@ -1804,7 +1808,7 @@ SCRATCH_FILES = (
             ["mutate.py"],
         ),
     ],
-    ids=["quoted", "unquoted", "prose", "folders"],
+    ids=["quoted", "unquoted", "words", "parenthesis", "prose", "folders"],
 )
 def test_a_named_path_is_shared_whole_and_never_its_prefix(
     repo, named, seen, hidden
@@ -2949,11 +2953,12 @@ def test_codex_may_read_the_files_each_source_names_so_far(repo):
     scratch = other_scratch_folder(repo)
     named = {n: scratch / f"{n} file.md" for n in ("plan", "hand", "ask")}
     named["prompt"] = scratch / "prompt.md"
-    for path in named.values():
+    prefix = scratch / "plan"
+    for path in [*named.values(), prefix, scratch / "plan final draft.md"]:
         path.write_text("x\n")
     review = folder_review(repo, plan=named["plan"])
     (review.path / "claude-handoff.md").write_text(
-        f"Read `{named['hand']}` first.\n"
+        f"Read `{named['hand']}` first.\nThen {prefix} final draft.md.\n"
     )
     repo.write_prompt(
         review.path, f"{cli.simplification_block()}\n\nSee {named['prompt']}."
@@ -2966,6 +2971,7 @@ def test_codex_may_read_the_files_each_source_names_so_far(repo):
     assert early <= reads(first)
     assert str(named["ask"]) not in reads(first)
     assert early | {str(named["ask"])} <= reads(last)
+    assert str(prefix) not in reads(first) | reads(last)
 
 
 def test_a_spec_reviews_spec_is_reopened_for_codex(repo):
