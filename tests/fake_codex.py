@@ -24,7 +24,8 @@ repo_exists (the target appears first, then the probe's own set -C and
 repo write run) | folder_unwritten | connected | no_denial | failed.
 FAKE_CODEX_PROFILE picks the profile's: pass | extra_write |
 extra_read_outside | extra_read_inside | missing_deny | two_profiles |
-no_profile | failed.
+no_profile | unknown_entry (a write entry with its attributes in another
+order) | failed.
 
 Per call, FAKE_CODEX_CASES and FAKE_CODEX_ANSWERS are JSON objects mapping
 part of the run folder's name (from the -o path) to a case or a response,
@@ -198,6 +199,11 @@ def prompt_input(case: str) -> int:
         rules.append((f"{reviews}/inside", "read"))
     rules.append((":root", "read"))
     entries = "".join(entry(path, access) for path, access in sorted(rules))
+    if case == "unknown_entry":
+        entries += (
+            '<entry escalatable="true" access="write"><path>/Users</path>'
+            "</entry>"
+        )
     found = (
         '<permission_profile type="managed"><file_system type="restricted">'
         f"{entries}</file_system></permission_profile>"

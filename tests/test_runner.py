@@ -3132,6 +3132,11 @@ FOLDER_ENV = ("TMPDIR", "TMPPREFIX", "UV_CACHE_DIR", "UV_NO_SYNC")
 def check_reason(case: str, repo, folder: Path) -> str | None:
     """A.6's reason for a fake case, filled by hand; None when it passes."""
     reviews = repo.path.resolve() / ".reviews"
+    no_profile = (
+        "xreview couldn't find Codex's permission profile in the output "
+        f"of codex debug prompt-input ({FAKE_VERSION}), so a Codex update "
+        "may have changed it."
+    )
     no_denial = (
         "A test command in Codex's sandbox failed without the operating "
         "system refusing it, so the check proved nothing: "
@@ -3167,11 +3172,8 @@ def check_reason(case: str, repo, folder: Path) -> str | None:
             f"of codex debug prompt-input ({FAKE_VERSION}), so xreview can't "
             "tell which one applies."
         ),
-        "no_profile": (
-            "xreview couldn't find Codex's permission profile in the output "
-            f"of codex debug prompt-input ({FAKE_VERSION}), so a Codex update "
-            "may have changed it."
-        ),
+        "no_profile": no_profile,
+        "unknown_entry": no_profile,
         "profile failed": (
             f"codex debug prompt-input failed ({FAKE_VERSION}): Error: "
             "unknown command 'prompt-input'"
@@ -3199,13 +3201,13 @@ SANDBOX_CASES = (
         "missing_deny",
         "two_profiles",
         "no_profile",
+        "unknown_entry",
         "profile failed",
     ],
 )
 def test_each_outcome_of_codexs_sandbox_checks(repo, case):
-    """Catches a failed folder write, an open connection, a refusal without
-    an operating-system denial, an extra write, a reopened deny path or two
-    profiles passing, and an extra read outside the denied paths failing."""
+    """Catches a check outcome with the wrong verdict or reason, such as an
+    unparsed entry passing or a read outside the denied paths failing."""
     from xreview import runner
 
     review = folder_review(repo)

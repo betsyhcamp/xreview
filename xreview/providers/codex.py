@@ -341,23 +341,28 @@ def write_test(sandbox: Sandbox, repo: Path) -> None:
             raise SandboxProblem(fill(NO_DENIAL, detail=detail))
 
 
-def profiles(output: str) -> list[list[tuple[str, str]]]:
+def profiles(output: str) -> list[list[tuple[str, str]] | None]:
     """Each permission profile inside an environment context in
     `codex debug prompt-input`'s output, as (access, path) entries; a
-    special entry such as :root keeps its name. Profiles elsewhere, such
-    as in AGENTS.md text, don't count."""
+    special entry such as :root keeps its name. A profile with an entry
+    xreview can't parse is None. Profiles elsewhere, such as in AGENTS.md
+    text, don't count."""
     try:
         texts = strings(json.loads(output))
     except ValueError:
         texts = [output]
-    found = []
+    found: list[list[tuple[str, str]] | None] = []
     for text in texts:
         for context in CONTEXT.findall(text):
             for block in PROFILE_BLOCK.findall(context):
+                entries = ENTRY.findall(block)
+                if len(entries) != block.count("<entry"):
+                    found.append(None)
+                    continue
                 found.append(
                     [
                         (access, html.unescape(path or special))
-                        for access, path, special in ENTRY.findall(block)
+                        for access, path, special in entries
                     ]
                 )
     return found
@@ -380,8 +385,8 @@ def profile_check(sandbox: Sandbox, repo: Path) -> None:
     own helper, pass."""
     argv = ["codex", "debug", "prompt-input", *settings(sandbox), "xreview"]
     found = profiles(run_check(argv, sandbox, repo))
-    if len(found) != 1:
-        text = NO_PROFILE if not found else TWO_PROFILES
+    if len(found) != 1 or found[0] is None:
+        text = TWO_PROFILES if len(found) > 1 else NO_PROFILE
         raise SandboxProblem(fill(text, version=known_version(sandbox.folder)))
     entries = set(found[0])
     wanted = {(access, path) for path, access in sandbox.rules.items()}
