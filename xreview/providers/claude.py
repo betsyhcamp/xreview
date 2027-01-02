@@ -52,6 +52,10 @@ INHERITED = (
     "CLAUDE_CODE_QUESTION_PREVIEW_FORMAT",
     "CLAUDE_CODE_EMIT_STARTUP_TIMING",
     "CLAUDE_CODE_STARTUP_FAILURE_RESULTS",
+    "CLAUDE_CODE_CHILD_NOTES_DIR",
+    "CLAUDE_CODE_STARTER_READS_FOLDER_SETTINGS",
+    "CLAUDE_CODE_HOST_HONORS_DEFAULT_TO_NO_IN_DIFF",
+    "CLAUDE_CODE_HOST_HONORS_DEFAULT_TO_NO_IN_CHROME",
 )
 # How a refused tool call reads: a deny rule, Auto's classifier, or the
 # sandbox. Any other tool error is an ordinary failure.

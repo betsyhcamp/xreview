@@ -385,6 +385,10 @@ def test_session_as_variables_are_dropped_and_memory_is_off(repo, call):
         CLAUDE_CODE_SESSION_ID=OTHER,
         CLAUDE_CODE_ENTRYPOINT="claude-vscode",
         CLAUDE_CODE_EXECPATH="/somewhere/claude",
+        CLAUDE_CODE_CHILD_NOTES_DIR=f"/tmp/claude-501/-p/{OTHER}/started",
+        CLAUDE_CODE_STARTER_READS_FOLDER_SETTINGS="0",
+        CLAUDE_CODE_HOST_HONORS_DEFAULT_TO_NO_IN_DIFF="1",
+        CLAUDE_CODE_HOST_HONORS_DEFAULT_TO_NO_IN_CHROME="1",
         CLAUDE_CODE_USE_BEDROCK="0",
     )
     env = last_call(repo)["env"]
@@ -396,6 +400,10 @@ def test_session_as_variables_are_dropped_and_memory_is_off(repo, call):
         "CLAUDE_CODE_SESSION_ID",
         "CLAUDE_CODE_ENTRYPOINT",
         "CLAUDE_CODE_EXECPATH",
+        "CLAUDE_CODE_CHILD_NOTES_DIR",
+        "CLAUDE_CODE_STARTER_READS_FOLDER_SETTINGS",
+        "CLAUDE_CODE_HOST_HONORS_DEFAULT_TO_NO_IN_DIFF",
+        "CLAUDE_CODE_HOST_HONORS_DEFAULT_TO_NO_IN_CHROME",
     ):
         assert env[name] is None, name
     assert env["CLAUDE_CODE_USE_BEDROCK"] == "0"
