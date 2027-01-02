@@ -255,15 +255,15 @@ def test_other_sessions_scratch_is_blocked_but_shared_temp_space_isnt(
         assert str(path) not in found, path
 
 
-@pytest.mark.parametrize("exists", [True, False])
+@pytest.mark.parametrize("gone", [None, "s", "root"])
 def test_interactive_sessions_scratchpads_are_blocked_whole(
-    repo, folders, call, exists
+    repo, folders, call, gone
 ):
     """Catches the shared scratchpad folder left readable, or blocked only
-    once it exists or entry by entry."""
+    once it or Claude Code's temp root exists, or entry by entry."""
     pads = folders.tmp_root / "s"
-    if not exists:
-        shutil.rmtree(pads)
+    if gone:
+        shutil.rmtree(pads if gone == "s" else folders.tmp_root)
     call()
     rules = last_call(repo)["settings"]["permissions"]["deny"]
     assert str(pads) in denied(repo)

@@ -302,12 +302,12 @@ def blocked(
                 found += around(entry, keep)
             elif TMP_LEFTOVERS.match(entry.name):
                 found.append(entry)
-        pads = tmp_root / SCRATCHPADS
-        if any(k.is_relative_to(pads) for k in keep):
-            found += around(pads, keep)
-        else:
-            # Blocked even before it exists, to cover one made mid-turn.
-            found.append(pads)
+    pads = tmp_root / SCRATCHPADS
+    if any(k.is_relative_to(pads) for k in keep):
+        found += around(pads, keep)
+    else:
+        # Blocked even before it exists, to cover one made mid-turn.
+        found.append(pads)
     home = codex_home().resolve()
     if any(k.is_relative_to(home) for k in keep):
         found += around(home, keep)
