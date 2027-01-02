@@ -62,6 +62,7 @@ class Folders:
             self.scratch / OTHER / "scratchpad",
             self.scratch / OTHER / "tasks",
             self.tmp_root / "-another-project" / OTHER / "scratchpad",
+            self.tmp_root / "s" / "123456789012" / "scratchpad",
             self.tmp_root / "xcopy",
             self.codex / "sessions",
         ):
@@ -252,6 +253,36 @@ def test_other_sessions_scratch_is_blocked_but_shared_temp_space_isnt(
         folders.tmp_root / "xcopy",
     ):
         assert str(path) not in found, path
+
+
+@pytest.mark.parametrize("exists", [True, False])
+def test_interactive_sessions_scratchpads_are_blocked_whole(
+    repo, folders, call, exists
+):
+    """Catches the shared scratchpad folder left readable, or blocked only
+    once it exists or entry by entry."""
+    pads = folders.tmp_root / "s"
+    if not exists:
+        shutil.rmtree(pads)
+    call()
+    rules = last_call(repo)["settings"]["permissions"]["deny"]
+    assert str(pads) in denied(repo)
+    assert f"Read(/{pads}/**)" in rules
+
+
+def test_a_named_file_in_an_interactive_scratchpad_stays_readable(
+    repo, folders, call
+):
+    """Catches the shared scratchpad block hiding a file the handoff names,
+    or opening that file's neighbors."""
+    pad = folders.tmp_root / "s" / "123456789012" / "scratchpad"
+    shared = pad / "notes.md"
+    shared.write_text("x\n")
+    (pad / "other.md").write_text("x\n")
+    call(shared=(shared,))
+    found = denied(repo)
+    assert not any(shared.resolve().is_relative_to(Path(p)) for p in found)
+    assert str(pad / "other.md") in found
 
 
 def test_codex_home_and_other_reviews_are_blocked(repo, folders, call):

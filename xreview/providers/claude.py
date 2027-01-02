@@ -225,6 +225,10 @@ PER_ENTRY = frozenset({"shell-snapshots", "session-env"})
 # What other sessions leave at the top of Claude Code's temp root. The
 # rest of it is shared temp space, Session B's own work included.
 TMP_LEFTOVERS = re.compile(r"^(cache-break-state-.*\.json|bash-edit-diff)$")
+# The temp root's folder of interactive sessions' scratchpads, each
+# s/<id>/scratchpad (Claude Code 2.1.358). Headless sessions, Session B's
+# included, get none, so it's blocked whole.
+SCRATCHPADS = "s"
 
 
 def around(root: Path, keep: list[Path]) -> list[Path]:
@@ -269,6 +273,7 @@ def blocked(
       background-task output included, except Session B's own, and what
       other sessions leave at its top. The rest of that root is shared temp
       space, where Session B's own work goes too.
+    - The temp root's folder of interactive sessions' scratchpads.
     - Codex's home folder, and the review's sibling review folders.
 
     The repo and the shared paths (files the handoff or the developer
@@ -293,6 +298,12 @@ def blocked(
                 found += around(entry, keep)
             elif TMP_LEFTOVERS.match(entry.name):
                 found.append(entry)
+        pads = tmp_root / SCRATCHPADS
+        if any(k.is_relative_to(pads) for k in keep):
+            found += around(pads, keep)
+        else:
+            # Blocked even before it exists, to cover one made mid-turn.
+            found.append(pads)
     home = codex_home().resolve()
     if any(k.is_relative_to(home) for k in keep):
         found += around(home, keep)
