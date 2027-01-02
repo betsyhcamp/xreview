@@ -62,6 +62,7 @@ class Folders:
             self.scratch / OTHER / "scratchpad",
             self.scratch / OTHER / "tasks",
             self.tmp_root / "-another-project" / OTHER / "scratchpad",
+            self.tmp_root / "s" / "123456789012" / "scratchpad",
             self.tmp_root / "xcopy",
             self.codex / "sessions",
         ):
@@ -254,6 +255,41 @@ def test_other_sessions_scratch_is_blocked_but_shared_temp_space_isnt(
         assert str(path) not in found, path
 
 
+@pytest.mark.parametrize("gone", [None, "s", "root"])
+def test_interactive_sessions_scratchpads_are_blocked_whole(
+    repo, folders, call, gone
+):
+    """Catches the shared scratchpad folder left readable, blocked entry by
+    entry, or only when it and the temp root exist or nothing is shared."""
+    pads = folders.tmp_root / "s"
+    if gone:
+        shutil.rmtree(pads if gone == "s" else folders.tmp_root)
+    call(shared=(repo.path / "a.txt",))
+    rules = last_call(repo)["settings"]["permissions"]["deny"]
+    assert str(pads) in denied(repo)
+    assert f"Read(/{pads}/**)" in rules
+
+
+def test_a_named_file_in_an_interactive_scratchpad_stays_readable(
+    repo, folders, call
+):
+    """Catches the shared scratchpad block hiding a file the handoff names,
+    or opening that file's neighbors or other sessions' scratchpads."""
+    pad = folders.tmp_root / "s" / "123456789012" / "scratchpad"
+    shared = pad / "notes.md"
+    shared.write_text("x\n")
+    (pad / "other.md").write_text("x\n")
+    another = folders.tmp_root / "s" / "999999999999"
+    another.mkdir()
+    call(shared=(shared,))
+    found = denied(repo)
+    rules = last_call(repo)["settings"]["permissions"]["deny"]
+    assert not any(shared.resolve().is_relative_to(Path(p)) for p in found)
+    assert str(pad / "other.md") in found
+    assert str(another) in found
+    assert f"Read(/{another}/**)" in rules
+
+
 def test_codex_home_and_other_reviews_are_blocked(repo, folders, call):
     reviews = repo.path / ".reviews"
     for name in ("this", "earlier"):
@@ -265,12 +301,19 @@ def test_codex_home_and_other_reviews_are_blocked(repo, folders, call):
     assert str((reviews / "this").resolve()) not in found
 
 
+@pytest.mark.parametrize("interactive", [False, True])
 def test_the_repo_is_never_blocked_even_inside_a_scratch_folder(
-    repo, folders, monkeypatch, run_dir
+    repo, folders, monkeypatch, run_dir, interactive
 ):
-    inside = folders.scratch / OTHER / "scratchpad" / "work" / "repo"
+    """Catches the repo blocked inside another session's scratch folder or
+    an interactive scratchpad, as when only shared paths are exempt."""
+    if interactive:
+        pad = folders.tmp_root / "s" / "123456789012" / "scratchpad"
+    else:
+        pad = folders.scratch / OTHER / "scratchpad"
+    inside = pad / "work" / "repo"
     shutil.copytree(repo.path, inside, symlinks=True)
-    (folders.scratch / OTHER / "scratchpad" / "notes.md").write_text("x\n")
+    (pad / "notes.md").write_text("x\n")
     for key, value in {
         "PATH": repo.env["PATH"],
         "FAKE_CLAUDE_LOG": str(repo.tmp / "claude-calls.jsonl"),
@@ -280,11 +323,8 @@ def test_the_repo_is_never_blocked_even_inside_a_scratch_folder(
     found = denied(repo)
     resolved = inside.resolve()
     assert not any(resolved.is_relative_to(Path(p)) for p in found)
-    for path in (
-        folders.scratch / OTHER / "tasks",
-        folders.scratch / OTHER / "scratchpad" / "notes.md",
-    ):
-        assert str(path.resolve()) in found, path
+    for path in (folders.scratch / OTHER / "tasks", pad / "notes.md"):
+        assert any(path.resolve().is_relative_to(Path(p)) for p in found), path
 
 
 def test_named_files_stay_readable_and_their_neighbors_dont(
@@ -354,6 +394,10 @@ def test_session_as_variables_are_dropped_and_memory_is_off(repo, call):
         CLAUDE_CODE_SESSION_ID=OTHER,
         CLAUDE_CODE_ENTRYPOINT="claude-vscode",
         CLAUDE_CODE_EXECPATH="/somewhere/claude",
+        CLAUDE_CODE_CHILD_NOTES_DIR=f"/tmp/claude-501/-p/{OTHER}/started",
+        CLAUDE_CODE_STARTER_READS_FOLDER_SETTINGS="0",
+        CLAUDE_CODE_HOST_HONORS_DEFAULT_TO_NO_IN_DIFF="1",
+        CLAUDE_CODE_HOST_HONORS_DEFAULT_TO_NO_IN_CHROME="1",
         CLAUDE_CODE_USE_BEDROCK="0",
     )
     env = last_call(repo)["env"]
@@ -365,6 +409,10 @@ def test_session_as_variables_are_dropped_and_memory_is_off(repo, call):
         "CLAUDE_CODE_SESSION_ID",
         "CLAUDE_CODE_ENTRYPOINT",
         "CLAUDE_CODE_EXECPATH",
+        "CLAUDE_CODE_CHILD_NOTES_DIR",
+        "CLAUDE_CODE_STARTER_READS_FOLDER_SETTINGS",
+        "CLAUDE_CODE_HOST_HONORS_DEFAULT_TO_NO_IN_DIFF",
+        "CLAUDE_CODE_HOST_HONORS_DEFAULT_TO_NO_IN_CHROME",
     ):
         assert env[name] is None, name
     assert env["CLAUDE_CODE_USE_BEDROCK"] == "0"
