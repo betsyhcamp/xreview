@@ -9,7 +9,7 @@ and this project adheres to **Semantic Versioning** (https://semver.org/).
 
 ### Fixed
 
-- **Other sessions' scratchpads**: Claude Code 2.1.358 keeps interactive and VS Code sessions' scratchpads in one shared folder, which Session B could read, Session A's included. Session B now can't, unless the handoff or your messages name a file there.
+- **Other sessions' scratchpads**: Claude Code 2.1.358 keeps interactive and VS Code sessions' scratchpads in one shared folder, which Session B could read, Session A's included. Session B now can't, unless the handoff or your messages name a file or folder there.
 - **Session A's variables**: Four more variables that Claude Code 2.1.358 sets in Session A no longer reach Session B or Codex. One of them made Session B register itself with Session A.
 
 ## [0.8.0] - 2026-12-29
